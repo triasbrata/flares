@@ -177,6 +177,33 @@ export const oneTimeToken = sqliteTable(
 );
 
 /**
+ * Tracks one OAuth sign-in from /authorize through to the redirect back.
+ *
+ * It carries the GoTrue-side parameters better-auth's own state does not know
+ * about — where to send the browser afterwards, and the PKCE challenge — and
+ * then becomes the store for the authorisation code when the client asked for
+ * the PKCE flow.
+ */
+export const oauthFlow = sqliteTable(
+  "oauth_flow",
+  {
+    id: text("id").primaryKey(),
+    provider: text("provider").notNull(),
+    redirectTo: text("redirectTo").notNull(),
+    codeChallenge: text("codeChallenge"),
+    codeChallengeMethod: text("codeChallengeMethod"),
+    /** Set once the provider round trip succeeds; exchanged at /token. */
+    authCode: text("authCode"),
+    /** better-auth session created for the signed-in user. */
+    sessionId: text("sessionId"),
+    consumedAt: integer("consumedAt", { mode: "timestamp" }),
+    expiresAt: integer("expiresAt", { mode: "timestamp" }).notNull(),
+    createdAt: integer("createdAt", { mode: "timestamp" }).notNull(),
+  },
+  (t) => [uniqueIndex("oauth_flow_auth_code_unique").on(t.authCode)],
+);
+
+/**
  * Fixed-window counters for rate limiting. Kept in D1 rather than KV so a
  * limit check is one atomic upsert with no extra binding.
  */
@@ -195,5 +222,6 @@ export const schema = {
   jwks,
   refreshToken,
   oneTimeToken,
+  oauthFlow,
   rateLimit,
 };

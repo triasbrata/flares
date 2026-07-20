@@ -7,7 +7,7 @@
  */
 import { createClient } from "@supabase/supabase-js";
 
-const URL = process.env.FLARES_URL ?? "http://localhost:8787";
+const BASE_URL = process.env.FLARES_URL ?? "http://localhost:8787";
 const ANON = process.env.FLARES_ANON_KEY ?? "local-anon-key";
 
 /**
@@ -22,7 +22,7 @@ const RUN_HEADERS = { "cf-connecting-ip": RUN_IP };
 const FLOOD_HEADERS = { "cf-connecting-ip": `10.255.${Math.floor(Math.random() * 256)}.${Math.floor(Math.random() * 256)}` };
 
 function client(extraHeaders = {}) {
-  return createClient(URL, ANON, {
+  return createClient(BASE_URL, ANON, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     global: { headers: { ...RUN_HEADERS, ...extraHeaders } },
   });
@@ -268,7 +268,7 @@ if (link) {
   check("GET /verify redirects", res.status === 302, `status=${res.status}`);
   const location = res.headers.get("location") ?? "";
   const fragment = new URLSearchParams(location.split("#")[1] ?? "");
-  check("tokens are returned in the URL fragment",
+  check("tokens are returned in the BASE_URL fragment",
     Boolean(fragment.get("access_token") && fragment.get("refresh_token")), location);
   check("the fragment declares a bearer token", fragment.get("token_type") === "bearer");
 
@@ -281,19 +281,19 @@ if (link) {
 }
 
 // --- apikey enforcement ------------------------------------------------
-const noKey = await fetch(`${URL}/auth/v1/settings`);
+const noKey = await fetch(`${BASE_URL}/auth/v1/settings`);
 check("a request without an apikey is rejected", noKey.status === 401, `status=${noKey.status}`);
 
-const badKey = await fetch(`${URL}/auth/v1/settings`, { headers: { apikey: "nope" } });
+const badKey = await fetch(`${BASE_URL}/auth/v1/settings`, { headers: { apikey: "nope" } });
 check("a wrong apikey is rejected", badKey.status === 401, `status=${badKey.status}`);
 
-const goodKey = await fetch(`${URL}/auth/v1/settings`, { headers: { apikey: ANON } });
+const goodKey = await fetch(`${BASE_URL}/auth/v1/settings`, { headers: { apikey: ANON } });
 check("the anon key is accepted", goodKey.status === 200, `status=${goodKey.status}`);
 
-const jwksPublic = await fetch(`${URL}/auth/v1/.well-known/jwks.json`);
+const jwksPublic = await fetch(`${BASE_URL}/auth/v1/.well-known/jwks.json`);
 check("JWKS stays publicly readable", jwksPublic.status === 200, `status=${jwksPublic.status}`);
 
-const verifyPublic = await fetch(`${URL}/auth/v1/verify?token=bogus&type=magiclink`, {
+const verifyPublic = await fetch(`${BASE_URL}/auth/v1/verify?token=bogus&type=magiclink`, {
   redirect: "manual",
 });
 check("emailed links work without an apikey", verifyPublic.status === 302,
@@ -421,7 +421,7 @@ if (changeCode) {
 const floodTarget = `flood-${crypto.randomUUID()}@example.com`;
 let limited = false;
 for (let i = 0; i < 34; i++) {
-  const res = await fetch(`${URL}/auth/v1/otp`, {
+  const res = await fetch(`${BASE_URL}/auth/v1/otp`, {
     method: "POST",
     headers: { apikey: ANON, "content-type": "application/json", ...FLOOD_HEADERS },
     body: JSON.stringify({ email: floodTarget }),
@@ -432,6 +432,85 @@ for (let i = 0; i < 34; i++) {
   }
 }
 check("repeated email requests are rate limited", limited);
+
+// --- OAuth ------------------------------------------------------------
+// The provider round trip itself cannot run here: it needs real credentials
+// and a real consent screen. What is checked is everything on this side of
+// the redirect.
+const settings = await (await fetch(`${BASE_URL}/auth/v1/settings`, { headers: { apikey: ANON } })).json();
+check("configured providers are advertised",
+  settings.external?.google === true && settings.external?.github === true,
+  JSON.stringify(settings.external));
+
+const authorize = await fetch(
+  `${BASE_URL}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent("http://localhost:3000/done")}`,
+  { headers: { apikey: ANON }, redirect: "manual" },
+);
+check("/authorize redirects to the provider", authorize.status === 302,
+  `status=${authorize.status}`);
+
+const providerUrl = new URL(authorize.headers.get("location") ?? "http://invalid.test");
+check("the redirect targets Google", providerUrl.hostname === "accounts.google.com",
+  providerUrl.toString());
+check("the provider request carries our client id",
+  providerUrl.searchParams.get("client_id") === "test-google-client-id",
+  providerUrl.searchParams.get("client_id") ?? "");
+check("the provider redirect_uri points back at this Worker",
+  providerUrl.searchParams.get("redirect_uri") === `${BASE_URL}/auth/v1/callback/google`,
+  providerUrl.searchParams.get("redirect_uri") ?? "");
+check("the provider request carries state", Boolean(providerUrl.searchParams.get("state")));
+
+const unknownProvider = await fetch(`${BASE_URL}/auth/v1/authorize?provider=facebook`, {
+  headers: { apikey: ANON },
+  redirect: "manual",
+});
+check("an unsupported provider is rejected", unknownProvider.status === 400,
+  `status=${unknownProvider.status}`);
+
+// --- redirect_to must not be attacker-controlled -----------------------
+const evil = "https://attacker.test/steal";
+const evilVerify = await fetch(
+  `${BASE_URL}/auth/v1/verify?token=bogus&type=magiclink&redirect_to=${encodeURIComponent(evil)}`,
+  { redirect: "manual" },
+);
+const evilTarget = evilVerify.headers.get("location") ?? "";
+check("an unlisted redirect_to is replaced, not honoured",
+  !evilTarget.startsWith("https://attacker.test"), evilTarget);
+
+const lookalike = "http://localhost:3000.attacker.test/steal";
+const lookalikeVerify = await fetch(
+  `${BASE_URL}/auth/v1/verify?token=bogus&type=magiclink&redirect_to=${encodeURIComponent(lookalike)}`,
+  { redirect: "manual" },
+);
+check("a look-alike origin is not accepted as a prefix match",
+  !(lookalikeVerify.headers.get("location") ?? "").startsWith("http://localhost:3000.attacker.test"),
+  lookalikeVerify.headers.get("location") ?? "");
+
+const allowedVerify = await fetch(
+  `${BASE_URL}/auth/v1/verify?token=bogus&type=magiclink&redirect_to=${encodeURIComponent("http://localhost:3000/ok")}`,
+  { redirect: "manual" },
+);
+check("an allowed redirect_to is honoured",
+  (allowedVerify.headers.get("location") ?? "").startsWith("http://localhost:3000/ok"),
+  allowedVerify.headers.get("location") ?? "");
+
+// --- PKCE exchange -----------------------------------------------------
+const badCode = await fetch(`${BASE_URL}/auth/v1/token?grant_type=pkce`, {
+  method: "POST",
+  headers: { apikey: ANON, "content-type": "application/json" },
+  body: JSON.stringify({ auth_code: "nonexistent", code_verifier: "whatever" }),
+});
+check("an unknown auth_code is rejected", badCode.status === 400, `status=${badCode.status}`);
+const badCodeBody = await badCode.json();
+check("PKCE errors use the OAuth envelope", badCodeBody.error === "invalid_grant",
+  JSON.stringify(badCodeBody));
+
+const noGrant = await fetch(`${BASE_URL}/auth/v1/token?grant_type=wat`, {
+  method: "POST",
+  headers: { apikey: ANON, "content-type": "application/json" },
+  body: JSON.stringify({}),
+});
+check("an unknown grant_type is rejected", noGrant.status === 400, `status=${noGrant.status}`);
 
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);

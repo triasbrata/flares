@@ -3,3 +3,10 @@
 BETTER_AUTH_SECRET=
 ANON_KEY=
 SERVICE_ROLE_KEY=
+
+# Social providers. Register the redirect URI as:
+#   ${GOTRUE_URL}/auth/v1/callback/<provider>
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=

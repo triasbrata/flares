@@ -10,6 +10,27 @@ import { schema } from "./db/schema";
 
 export const BASE_PATH = "/auth/v1";
 
+export const SOCIAL_PROVIDERS = ["google", "github"] as const;
+export type SocialProvider = (typeof SOCIAL_PROVIDERS)[number];
+
+/** A provider counts as configured only when both credentials are present. */
+export function enabledProviders(env: Env) {
+  const providers: Record<string, { clientId: string; clientSecret: string }> = {};
+  if (env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
+    providers.google = {
+      clientId: env.GOOGLE_CLIENT_ID,
+      clientSecret: env.GOOGLE_CLIENT_SECRET,
+    };
+  }
+  if (env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET) {
+    providers.github = {
+      clientId: env.GITHUB_CLIENT_ID,
+      clientSecret: env.GITHUB_CLIENT_SECRET,
+    };
+  }
+  return providers;
+}
+
 export type Auth = ReturnType<typeof createAuth>;
 export type Db = ReturnType<typeof createDb>;
 
@@ -35,6 +56,17 @@ export function createAuth(env: Env) {
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.GOTRUE_URL,
     basePath: BASE_PATH,
+
+    socialProviders: enabledProviders(env),
+
+    account: {
+      accountLinking: {
+        enabled: true,
+        // Matches GoTrue: providers that assert a verified email fold into the
+        // existing account for that address instead of creating a duplicate.
+        trustedProviders: ["google", "github"],
+      },
+    },
 
     emailAndPassword: {
       enabled: true,

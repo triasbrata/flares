@@ -29,6 +29,18 @@ export interface Env {
   MAILER_FROM_NAME?: string;
   /** Default post-verification redirect, mirroring GOTRUE_SITE_URL. */
   SITE_URL?: string;
+  /** Comma-separated extra origins accepted as `redirect_to`. */
+  ADDITIONAL_REDIRECT_URLS?: string;
   /** Minutes a magic link / OTP stays valid. GoTrue default is 60. */
   OTP_EXPIRY_MINUTES?: string;
+
+  /**
+   * Social providers. A provider is offered only when both halves are set.
+   * The redirect URI to register with each provider is
+   *   ${GOTRUE_URL}/auth/v1/callback/<provider>
+   */
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
 }

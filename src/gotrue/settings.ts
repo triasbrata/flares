@@ -1,3 +1,4 @@
+import { enabledProviders } from "../auth";
 import type { Env } from "../env";
 
 /**
@@ -51,6 +52,9 @@ export function buildSettings(env: Env): Settings {
     external[provider] = ENABLED.has(provider);
   }
   external.anonymous_users = env.ENABLE_ANONYMOUS === "true";
+  for (const provider of Object.keys(enabledProviders(env))) {
+    external[provider] = true;
+  }
 
   return {
     external,

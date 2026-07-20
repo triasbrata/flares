@@ -1,9 +1,9 @@
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 
-import { createDb, type Auth, type Db } from "../auth";
+import { BASE_PATH, createDb, type Auth, type Db } from "../auth";
 import type { Env } from "../env";
-import { user as userTable } from "../db/schema";
+import { session as sessionTable, user as userTable } from "../db/schema";
 import { bearerFrom, verifyAccessToken } from "../lib/jwt";
 import { errors, GotrueError } from "./errors";
 import {
@@ -14,6 +14,16 @@ import {
   issueOtp,
   type OtpType,
 } from "./otp";
+import {
+  attachAuthCode,
+  exchangeAuthCode,
+  isSocialProvider,
+  loadFlow,
+  markConsumed,
+  providerAuthorizeUrl,
+  providerEnabled,
+  startFlow,
+} from "./oauth";
 import { enforceRateLimit } from "../lib/ratelimit";
 import { issueSession, revokeSession, rotateSession, startSession } from "./session";
 import { toGotrueUser, parseJson } from "./user";
@@ -152,6 +162,46 @@ async function limitEmailSend(db: Db, c: { req: { header(name: string): string |
   await enforceRateLimit(db, `email:ip:${clientIp}`, EMAIL_RULE, message);
 }
 
+/**
+ * Resolves `redirect_to` against the allowed set, falling back to SITE_URL.
+ *
+ * This is the single most dangerous parameter in the OAuth flow: whatever it
+ * names is where the session tokens are delivered. An unvalidated value hands
+ * any caller a working account takeover, so anything not explicitly allowed is
+ * replaced rather than rejected — GoTrue behaves the same way.
+ */
+function resolveRedirect(env: Env, requested: string | undefined): string {
+  const fallback = env.SITE_URL ?? env.GOTRUE_URL;
+  if (!requested) return fallback;
+
+  let target: URL;
+  try {
+    target = new URL(requested);
+  } catch {
+    return fallback;
+  }
+
+  const allowed = [env.SITE_URL, env.GOTRUE_URL, ...(env.ADDITIONAL_REDIRECT_URLS ?? "")
+    .split(",")
+    .map((s: string) => s.trim())
+    .filter(Boolean)];
+
+  for (const entry of allowed) {
+    if (!entry) continue;
+    let base: URL;
+    try {
+      base = new URL(entry);
+    } catch {
+      continue;
+    }
+    // Compare origins, not prefixes: a string prefix check would let
+    // https://site.example.com.attacker.test through.
+    if (base.origin === target.origin) return target.toString();
+  }
+
+  return fallback;
+}
+
 export const gotrue = new Hono<{ Bindings: Env; Variables: Vars }>();
 
 gotrue.use("*", async (c, next) => {
@@ -270,6 +320,21 @@ gotrue.post("/token", async (c) => {
       .where(eq(userTable.id, result.user.id));
 
     return c.json(await issueSession(auth, db, c.env, result.token));
+  }
+
+  if (grantType === "pkce") {
+    if (!body.auth_code) throw errors.invalidGrant("invalid flow state, no valid flow state found");
+
+    const { sessionId } = await exchangeAuthCode(db, {
+      authCode: body.auth_code,
+      codeVerifier: body.code_verifier,
+    });
+    const sessionRow = await db.query.session.findFirst({
+      where: eq(sessionTable.id, sessionId),
+    });
+    if (!sessionRow) throw errors.invalidGrant("invalid flow state, no valid flow state found");
+
+    return c.json(await issueSession(auth, db, c.env, sessionRow.token));
   }
 
   if (grantType === "refresh_token") {
@@ -399,7 +464,12 @@ gotrue.post("/otp", async (c) => {
       .where(eq(userTable.id, userId));
   }
 
-  await issueOtp(db, c.env, { userId, email, type, redirectTo: body.redirect_to });
+  await issueOtp(db, c.env, {
+    userId,
+    email,
+    type,
+    redirectTo: resolveRedirect(c.env, body.redirect_to),
+  });
   return c.json({});
 });
 
@@ -420,7 +490,7 @@ gotrue.post("/recover", async (c) => {
       userId: existing.id,
       email: body.email,
       type: "recovery",
-      redirectTo: body.redirect_to,
+      redirectTo: resolveRedirect(c.env, body.redirect_to),
     });
   }
   return c.json({});
@@ -446,7 +516,7 @@ gotrue.post("/resend", async (c) => {
       userId: existing.id,
       email: body.email,
       type: body.type,
-      redirectTo: body.redirect_to,
+      redirectTo: resolveRedirect(c.env, body.redirect_to),
     });
   }
   return c.json({});
@@ -539,7 +609,7 @@ gotrue.get("/verify", async (c) => {
     throw errors.unprocessable("validation_failed", "A token is required");
   }
 
-  const redirectTo = c.req.query("redirect_to") ?? c.env.SITE_URL ?? c.env.GOTRUE_URL;
+  const redirectTo = resolveRedirect(c.env, c.req.query("redirect_to"));
 
   try {
     // The emailed link carries the hash itself, not the typed code.
@@ -565,6 +635,116 @@ gotrue.get("/verify", async (c) => {
     });
     return c.redirect(`${redirectTo}#${fragment.toString()}`, 302);
   }
+});
+
+/**
+ * GET /authorize — starts an OAuth sign-in.
+ *
+ * `redirect_to` is checked against SITE_URL: an unchecked value here is an
+ * open redirect, and worse, it is where the session tokens get delivered.
+ */
+gotrue.get("/authorize", async (c) => {
+  const provider = c.req.query("provider");
+  if (!isSocialProvider(provider)) {
+    throw errors.badRequest("validation_failed", `Unsupported provider: ${provider ?? ""}`);
+  }
+  if (!providerEnabled(c.env, provider)) {
+    throw errors.badRequest(
+      "provider_disabled",
+      `Provider ${provider} is not enabled on this instance`,
+    );
+  }
+
+  const redirectTo = resolveRedirect(c.env, c.req.query("redirect_to"));
+  const flowId = await startFlow(c.var.db, {
+    provider,
+    redirectTo,
+    codeChallenge: c.req.query("code_challenge"),
+    codeChallengeMethod: c.req.query("code_challenge_method"),
+  });
+
+  const callback = `${c.env.GOTRUE_URL}${BASE_PATH}/callback?flow=${flowId}`;
+  const scopes = c.req.query("scopes")?.split(/[\s,]+/).filter(Boolean);
+
+  const url = await providerAuthorizeUrl(c.var.auth, {
+    provider,
+    callbackURL: callback,
+    errorCallbackURL: callback,
+    scopes,
+  });
+  return c.redirect(url, 302);
+});
+
+/**
+ * GET /callback — where better-auth lands the browser once the provider round
+ * trip is done, with its session cookie set.
+ *
+ * Delivery depends on what the client asked for at /authorize: a PKCE client
+ * gets `?code=`, everything else gets tokens in the fragment. auth-js defaults
+ * to the implicit flow, so the fragment is the common path.
+ */
+gotrue.get("/callback", async (c) => {
+  const flowId = c.req.query("flow");
+  if (!flowId) {
+    throw errors.badRequest("bad_oauth_state", "Missing flow state");
+  }
+
+  const flow = await loadFlow(c.var.db, flowId);
+
+  const providerError = c.req.query("error") ?? c.req.query("error_description");
+  if (providerError) {
+    await markConsumed(c.var.db, flowId);
+    return c.redirect(
+      `${flow.redirectTo}#${new URLSearchParams({
+        error: "server_error",
+        error_description: providerError,
+      })}`,
+      302,
+    );
+  }
+
+  // better-auth signs the user in by setting its session cookie on this
+  // redirect, so the session is read back from the incoming request.
+  const resolved = await c.var.auth.api.getSession({ headers: c.req.raw.headers });
+  if (!resolved?.session) {
+    await markConsumed(c.var.db, flowId);
+    return c.redirect(
+      `${flow.redirectTo}#${new URLSearchParams({
+        error: "server_error",
+        error_description: "OAuth sign-in did not produce a session",
+      })}`,
+      302,
+    );
+  }
+
+  await c.var.db
+    .update(userTable)
+    .set({
+      lastSignInAt: new Date(),
+      appMetadata: JSON.stringify({ provider: flow.provider, providers: [flow.provider] }),
+      updatedAt: new Date(),
+    })
+    .where(eq(userTable.id, resolved.session.userId));
+
+  if (flow.codeChallenge) {
+    const authCode = await attachAuthCode(c.var.db, flowId, resolved.session.id);
+    const url = new URL(flow.redirectTo);
+    url.searchParams.set("code", authCode);
+    return c.redirect(url.toString(), 302);
+  }
+
+  await markConsumed(c.var.db, flowId);
+  const session = await issueSession(c.var.auth, c.var.db, c.env, resolved.session.token);
+  const fragment = new URLSearchParams({
+    access_token: session.access_token,
+    expires_in: String(session.expires_in),
+    expires_at: String(session.expires_at),
+    refresh_token: session.refresh_token,
+    token_type: "bearer",
+    provider_token: "",
+  });
+  fragment.delete("provider_token");
+  return c.redirect(`${flow.redirectTo}#${fragment.toString()}`, 302);
 });
 
 /** POST /logout — revokes the current session. Always 204, like GoTrue. */
