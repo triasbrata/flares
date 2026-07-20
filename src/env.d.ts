@@ -18,4 +18,6 @@ export interface Env {
   /** When "true", signup returns a session immediately instead of requiring email confirmation. */
   MAILER_AUTOCONFIRM?: string;
   DISABLE_SIGNUP?: string;
+  /** Mirrors GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED. Off unless "true". */
+  ENABLE_ANONYMOUS?: string;
 }

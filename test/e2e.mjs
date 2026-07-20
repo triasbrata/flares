@@ -123,5 +123,43 @@ const afterSignOut = await supabase.auth.refreshSession({ refresh_token: live.re
 check("refresh token is dead after signOut", Boolean(afterSignOut.error),
   JSON.stringify(afterSignOut.data));
 
+// --- anonymous sign-in -------------------------------------------------
+const anonClient = createClient(URL, ANON, {
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+});
+const anonIn = await anonClient.auth.signInAnonymously({ options: { data: { seat: "12A" } } });
+check("signInAnonymously succeeds", !anonIn.error, anonIn.error?.message);
+check("anonymous user is flagged", anonIn.data?.user?.is_anonymous === true,
+  JSON.stringify(anonIn.data?.user));
+check("anonymous user reports no email", anonIn.data?.user?.email === "",
+  JSON.stringify(anonIn.data?.user?.email));
+check("anonymous user has no email_confirmed_at",
+  anonIn.data?.user?.email_confirmed_at === null,
+  JSON.stringify(anonIn.data?.user?.email_confirmed_at));
+check("anonymous app_metadata records provider",
+  anonIn.data?.user?.app_metadata?.provider === "anonymous",
+  JSON.stringify(anonIn.data?.user?.app_metadata));
+check("anonymous user keeps user_metadata", anonIn.data?.user?.user_metadata?.seat === "12A",
+  JSON.stringify(anonIn.data?.user?.user_metadata));
+
+const anonSession = anonIn.data?.session;
+const anonClaims = anonSession
+  ? JSON.parse(atob(anonSession.access_token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")))
+  : {};
+check("anonymous access token claims is_anonymous", anonClaims.is_anonymous === true,
+  JSON.stringify(anonClaims));
+check("anonymous user still gets the authenticated role",
+  anonClaims.role === "authenticated", JSON.stringify(anonClaims.role));
+
+const anonRefreshed = await anonClient.auth.refreshSession({
+  refresh_token: anonSession.refresh_token,
+});
+check("anonymous session refreshes", !anonRefreshed.error, anonRefreshed.error?.message);
+
+const secondAnon = await anonClient.auth.signInAnonymously();
+check("a second anonymous sign-in gets a distinct user",
+  secondAnon.data?.user?.id && secondAnon.data.user.id !== anonIn.data?.user?.id,
+  secondAnon.error?.message);
+
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);

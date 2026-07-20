@@ -53,7 +53,12 @@ async function stampGotrueColumns(
   db: Db,
   env: Env,
   userId: string,
-  opts: { metadata?: Record<string, unknown>; provider?: string; signedIn?: boolean },
+  opts: {
+    metadata?: Record<string, unknown>;
+    provider?: string;
+    signedIn?: boolean;
+    skipEmailConfirm?: boolean;
+  },
 ): Promise<void> {
   const now = new Date();
   const patch: Partial<typeof userTable.$inferInsert> = { updatedAt: now };
@@ -63,7 +68,7 @@ async function stampGotrueColumns(
     patch.appMetadata = JSON.stringify({ provider: opts.provider, providers: [opts.provider] });
   }
   if (opts.signedIn) patch.lastSignInAt = now;
-  if (env.MAILER_AUTOCONFIRM === "true") patch.emailConfirmedAt = now;
+  if (env.MAILER_AUTOCONFIRM === "true" && !opts.skipEmailConfirm) patch.emailConfirmedAt = now;
 
   await db.update(userTable).set(patch).where(eq(userTable.id, userId));
 }
@@ -107,9 +112,34 @@ gotrue.post("/signup", async (c) => {
   if (c.env.DISABLE_SIGNUP === "true") {
     throw errors.unprocessable("signup_disabled", "Signups not allowed for this instance");
   }
+
+  // auth-js has no dedicated anonymous endpoint: `signInAnonymously()` posts
+  // to /signup with neither an email nor a phone, and the server infers it.
   if (!body.email && !body.phone) {
-    throw errors.unprocessable("validation_failed", "Anonymous sign-ins are not enabled");
+    if (c.env.ENABLE_ANONYMOUS !== "true") {
+      throw errors.unprocessable("anonymous_provider_disabled", "Anonymous sign-ins are disabled");
+    }
+
+    let anon: Awaited<ReturnType<typeof auth.api.signInAnonymous>>;
+    try {
+      anon = await auth.api.signInAnonymous();
+    } catch (err) {
+      throw mapAuthError(err);
+    }
+    if (!anon?.token) throw errors.internal("Failed to create anonymous user");
+
+    await stampGotrueColumns(db, c.env, anon.user.id, {
+      metadata: body.data ?? {},
+      provider: "anonymous",
+      signedIn: true,
+      // An anonymous user has no email to confirm, so it must not inherit the
+      // instance-wide autoconfirm stamp.
+      skipEmailConfirm: true,
+    });
+
+    return c.json(await issueSession(auth, db, c.env, anon.token));
   }
+
   if (body.phone) {
     throw errors.unprocessable("validation_failed", "Phone signups are not enabled");
   }

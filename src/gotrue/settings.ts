@@ -50,6 +50,7 @@ export function buildSettings(env: Env): Settings {
   for (const provider of KNOWN_PROVIDERS) {
     external[provider] = ENABLED.has(provider);
   }
+  external.anonymous_users = env.ENABLE_ANONYMOUS === "true";
 
   return {
     external,

@@ -22,7 +22,8 @@
     "JWT_EXP": "3600",
     "ALLOWED_ORIGINS": "*",
     "MAILER_AUTOCONFIRM": "true",
-    "DISABLE_SIGNUP": "false"
+    "DISABLE_SIGNUP": "false",
+    "ENABLE_ANONYMOUS": "true"
   }
   // Secrets (set via `wrangler secret put`, or .dev.vars locally):
   //   BETTER_AUTH_SECRET, ANON_KEY, SERVICE_ROLE_KEY

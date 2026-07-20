@@ -1,5 +1,6 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { anonymous } from "better-auth/plugins/anonymous";
 import { bearer } from "better-auth/plugins/bearer";
 import { jwt } from "better-auth/plugins/jwt";
 import { drizzle } from "drizzle-orm/d1";
@@ -64,6 +65,10 @@ export function createAuth(env: Env) {
       // Lets the shim resolve a session from `Authorization: Bearer <session
       // token>` when calling better-auth server-side, instead of forging cookies.
       bearer(),
+      // Anonymous users still need a row in `user`, and `email` is UNIQUE, so
+      // the plugin mints a synthetic address. `toGotrueUser` blanks it out of
+      // responses; GoTrue reports anonymous users with an empty email.
+      anonymous({ emailDomainName: "anonymous.flares.local" }),
       jwt({
         jwks: {
           keyPairConfig: { alg: "ES256" },
