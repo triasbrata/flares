@@ -1,5 +1,6 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { bearer } from "better-auth/plugins/bearer";
 import { jwt } from "better-auth/plugins/jwt";
 import { drizzle } from "drizzle-orm/d1";
 
@@ -9,6 +10,13 @@ import { schema } from "./db/schema";
 export const BASE_PATH = "/auth/v1";
 
 export type Auth = ReturnType<typeof createAuth>;
+export type Db = ReturnType<typeof createDb>;
+
+/** GoTrue columns are written straight through drizzle; better-auth marks them
+ * `input: false` so they cannot be set through its own API surface. */
+export function createDb(env: Env) {
+  return drizzle(env.DB, { schema });
+}
 
 /**
  * D1 bindings only exist inside `fetch()`, so the auth instance is built per
@@ -16,7 +24,7 @@ export type Auth = ReturnType<typeof createAuth>;
  * signing keys are read from the `jwks` table lazily on first sign.
  */
 export function createAuth(env: Env) {
-  const db = drizzle(env.DB, { schema });
+  const db = createDb(env);
   const issuer = env.JWT_ISS ?? `${env.GOTRUE_URL}${BASE_PATH}`;
   const audience = env.JWT_AUD ?? "authenticated";
   const expiresIn = Number(env.JWT_EXP ?? 3600);
@@ -53,6 +61,9 @@ export function createAuth(env: Env) {
     },
 
     plugins: [
+      // Lets the shim resolve a session from `Authorization: Bearer <session
+      // token>` when calling better-auth server-side, instead of forging cookies.
+      bearer(),
       jwt({
         jwks: {
           keyPairConfig: { alg: "ES256" },

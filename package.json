@@ -10,19 +10,19 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate:local": "wrangler d1 migrations apply flares-auth --local",
     "db:migrate:remote": "wrangler d1 migrations apply flares-auth --remote",
-    "test": "vitest run"
+    "test:e2e": "node test/e2e.mjs"
   },
   "dependencies": {
     "better-auth": "1.6.23",
     "drizzle-orm": "0.45.2",
-    "hono": "4.12.31"
+    "hono": "4.12.31",
+    "jose": "^6.2.3"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260719.1",
     "@supabase/supabase-js": "2.110.7",
     "drizzle-kit": "^0.31.10",
     "typescript": "^5.9.0",
-    "vitest": "^4.1.10",
     "wrangler": "^4.112.0"
   }
 }

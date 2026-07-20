@@ -4,6 +4,7 @@ import { cors } from "hono/cors";
 import { BASE_PATH, createAuth, type Auth } from "./auth";
 import type { Env } from "./env";
 import { errorResponse } from "./gotrue/errors";
+import { gotrue } from "./gotrue/routes";
 import { buildSettings } from "./gotrue/settings";
 
 type Vars = { auth: Auth };
@@ -49,6 +50,10 @@ app.get(`${BASE_PATH}/health`, (c) =>
 );
 
 app.get(`${BASE_PATH}/settings`, (c) => c.json(buildSettings(c.env)));
+
+// GoTrue-shaped endpoints. Registered before the better-auth fallback so they
+// take precedence on any overlapping path.
+app.route(BASE_PATH, gotrue);
 
 /**
  * Fallback to better-auth's own router. This is what serves

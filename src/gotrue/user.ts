@@ -1,0 +1,65 @@
+import type { user as userTable } from "../db/schema";
+
+type UserRow = typeof userTable.$inferSelect;
+
+/** GoTrue's user JSON, as consumed by `@supabase/auth-js`. */
+export interface GotrueUser {
+  id: string;
+  aud: string;
+  role: string;
+  email: string;
+  email_confirmed_at: string | null;
+  phone: string;
+  phone_confirmed_at: string | null;
+  confirmed_at: string | null;
+  last_sign_in_at: string | null;
+  app_metadata: Record<string, unknown>;
+  user_metadata: Record<string, unknown>;
+  identities: unknown[];
+  created_at: string;
+  updated_at: string;
+  is_anonymous: boolean;
+  is_sso_user: boolean;
+}
+
+export function parseJson(value: unknown): Record<string, unknown> {
+  if (typeof value !== "string" || value.length === 0) return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function iso(value: Date | null | undefined): string | null {
+  return value ? new Date(value).toISOString() : null;
+}
+
+export function toGotrueUser(row: UserRow): GotrueUser {
+  const emailConfirmedAt = iso(row.emailConfirmedAt);
+  const phoneConfirmedAt = iso(row.phoneConfirmedAt);
+
+  return {
+    id: row.id,
+    aud: row.aud,
+    role: row.role,
+    // GoTrue represents "no email" as an empty string, not null. Anonymous
+    // users still carry a synthetic address in the `user` table, which must
+    // not leak into the response.
+    email: row.isAnonymous ? "" : (row.email ?? ""),
+    email_confirmed_at: emailConfirmedAt,
+    phone: row.phone ?? "",
+    phone_confirmed_at: phoneConfirmedAt,
+    // GoTrue sets `confirmed_at` to whichever identity was confirmed first.
+    confirmed_at: emailConfirmedAt ?? phoneConfirmedAt,
+    last_sign_in_at: iso(row.lastSignInAt),
+    app_metadata: parseJson(row.appMetadata),
+    user_metadata: parseJson(row.userMetadata),
+    identities: [],
+    created_at: new Date(row.createdAt).toISOString(),
+    updated_at: new Date(row.updatedAt).toISOString(),
+    is_anonymous: Boolean(row.isAnonymous),
+    is_sso_user: Boolean(row.isSsoUser),
+  };
+}
