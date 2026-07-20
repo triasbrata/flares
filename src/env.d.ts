@@ -1,5 +1,7 @@
 export interface Env {
   DB: D1Database;
+  /** Cloudflare Email Service binding. Absent unless `send_email` is configured. */
+  EMAIL?: SendEmail;
   /** Signs/encrypts better-auth internals, including the stored JWKS private keys. */
   BETTER_AUTH_SECRET: string;
   /** Public origin this Worker is served from, e.g. https://auth.example.com */
@@ -20,4 +22,13 @@ export interface Env {
   DISABLE_SIGNUP?: string;
   /** Mirrors GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED. Off unless "true". */
   ENABLE_ANONYMOUS?: string;
+  /** "cloudflare" to send through the EMAIL binding; anything else logs instead. */
+  MAILER_BACKEND?: string;
+  /** Sender address. Its domain must be onboarded to Email Sending. */
+  MAILER_FROM?: string;
+  MAILER_FROM_NAME?: string;
+  /** Default post-verification redirect, mirroring GOTRUE_SITE_URL. */
+  SITE_URL?: string;
+  /** Minutes a magic link / OTP stays valid. GoTrue default is 60. */
+  OTP_EXPIRY_MINUTES?: string;
 }

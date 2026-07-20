@@ -6,7 +6,15 @@ import type { Env } from "../env";
 import { user as userTable } from "../db/schema";
 import { bearerFrom, verifyAccessToken } from "../lib/jwt";
 import { errors, GotrueError } from "./errors";
-import { issueSession, revokeSession, rotateSession } from "./session";
+import {
+  consumeOtp,
+  createPasswordlessUser,
+  findUserByEmail,
+  isOtpType,
+  issueOtp,
+  type OtpType,
+} from "./otp";
+import { issueSession, revokeSession, rotateSession, startSession } from "./session";
 import { toGotrueUser, parseJson } from "./user";
 
 type Vars = { auth: Auth; db: Db };
@@ -257,6 +265,200 @@ gotrue.put("/user", async (c) => {
   }
 
   return c.json(toGotrueUser(await loadUser(db, claims.sub)));
+});
+
+/**
+ * POST /otp — magic link / email OTP.
+ *
+ * Always answers 200 with an empty body, whether or not the address exists,
+ * so the endpoint cannot be used to enumerate registered users.
+ */
+gotrue.post("/otp", async (c) => {
+  const auth = c.var.auth;
+  const db = c.var.db;
+  const body = await c.req
+    .json<{
+      email?: string;
+      phone?: string;
+      create_user?: boolean;
+      data?: Record<string, unknown>;
+      redirect_to?: string;
+    }>()
+    .catch(() => ({}) as Record<string, never>);
+
+  if (body.phone) {
+    throw errors.unprocessable("validation_failed", "Phone sign-ins are not enabled");
+  }
+  if (!body.email) {
+    throw errors.unprocessable("validation_failed", "An email address is required");
+  }
+
+  const email = body.email.toLowerCase();
+  const existing = await findUserByEmail(db, email);
+  const shouldCreate = body.create_user !== false;
+
+  if (!existing && !shouldCreate) return c.json({});
+  if (c.env.DISABLE_SIGNUP === "true" && !existing) return c.json({});
+
+  let userId: string;
+  let type: OtpType;
+  if (existing) {
+    userId = existing.id;
+    type = "magiclink";
+  } else {
+    const created = await createPasswordlessUser(auth, db, email);
+    userId = created.id;
+    type = "signup";
+  }
+
+  if (body.data) {
+    const current = existing ? parseJson(existing.userMetadata) : {};
+    await db
+      .update(userTable)
+      .set({ userMetadata: JSON.stringify({ ...current, ...body.data }), updatedAt: new Date() })
+      .where(eq(userTable.id, userId));
+  }
+
+  await issueOtp(db, c.env, { userId, email, type, redirectTo: body.redirect_to });
+  return c.json({});
+});
+
+/** POST /recover — password reset email. Empty 200 regardless, as above. */
+gotrue.post("/recover", async (c) => {
+  const body = await c.req
+    .json<{ email?: string; redirect_to?: string }>()
+    .catch(() => ({}) as Record<string, never>);
+  if (!body.email) {
+    throw errors.unprocessable("validation_failed", "An email address is required");
+  }
+
+  const existing = await findUserByEmail(c.var.db, body.email);
+  if (existing) {
+    await issueOtp(c.var.db, c.env, {
+      userId: existing.id,
+      email: body.email,
+      type: "recovery",
+      redirectTo: body.redirect_to,
+    });
+  }
+  return c.json({});
+});
+
+/** POST /resend — reissues a token of the requested type. */
+gotrue.post("/resend", async (c) => {
+  const body = await c.req
+    .json<{ email?: string; type?: string; redirect_to?: string }>()
+    .catch(() => ({}) as Record<string, never>);
+  if (!body.email) {
+    throw errors.unprocessable("validation_failed", "An email address is required");
+  }
+  if (!isOtpType(body.type)) {
+    throw errors.unprocessable("validation_failed", "Invalid type");
+  }
+
+  const existing = await findUserByEmail(c.var.db, body.email);
+  if (existing) {
+    await issueOtp(c.var.db, c.env, {
+      userId: existing.id,
+      email: body.email,
+      type: body.type,
+      redirectTo: body.redirect_to,
+    });
+  }
+  return c.json({});
+});
+
+/**
+ * Consumes a token and returns the resulting session. Shared by POST and GET
+ * /verify, which differ only in how the result is delivered.
+ */
+async function verifyAndStart(
+  auth: Auth,
+  db: Db,
+  env: Env,
+  args: { type: OtpType; token?: string; tokenHash?: string; email?: string },
+) {
+  const row = await consumeOtp(db, args);
+
+  // Verifying a link proves control of the address, so confirm it here rather
+  // than relying on the instance-wide autoconfirm setting.
+  if (row.type !== "recovery") {
+    await db
+      .update(userTable)
+      .set({ emailVerified: true, emailConfirmedAt: new Date(), updatedAt: new Date() })
+      .where(eq(userTable.id, row.userId));
+  }
+  await db
+    .update(userTable)
+    .set({ lastSignInAt: new Date() })
+    .where(eq(userTable.id, row.userId));
+
+  const sessionToken = await startSession(auth, row.userId);
+  return { session: await issueSession(auth, db, env, sessionToken), row };
+}
+
+/** POST /verify — exchanges a code or token hash for a session. */
+gotrue.post("/verify", async (c) => {
+  const body = await c.req
+    .json<{ type?: string; token?: string; token_hash?: string; email?: string }>()
+    .catch(() => ({}) as Record<string, never>);
+
+  if (!isOtpType(body.type)) {
+    throw errors.unprocessable("validation_failed", "Invalid type");
+  }
+
+  const { session } = await verifyAndStart(c.var.auth, c.var.db, c.env, {
+    type: body.type,
+    token: body.token,
+    tokenHash: body.token_hash,
+    email: body.email,
+  });
+  return c.json(session);
+});
+
+/**
+ * GET /verify — the target of the emailed link.
+ *
+ * Tokens are returned in the URL fragment, matching GoTrue's implicit flow:
+ * fragments are not sent to the server, so the redirect target's host never
+ * sees them in its logs.
+ */
+gotrue.get("/verify", async (c) => {
+  const type = c.req.query("type");
+  const token = c.req.query("token");
+  if (!isOtpType(type)) {
+    throw errors.unprocessable("validation_failed", "Invalid type");
+  }
+  if (!token) {
+    throw errors.unprocessable("validation_failed", "A token is required");
+  }
+
+  const redirectTo = c.req.query("redirect_to") ?? c.env.SITE_URL ?? c.env.GOTRUE_URL;
+
+  try {
+    // The emailed link carries the hash itself, not the typed code.
+    const { session } = await verifyAndStart(c.var.auth, c.var.db, c.env, {
+      type,
+      tokenHash: token,
+    });
+    const fragment = new URLSearchParams({
+      access_token: session.access_token,
+      expires_in: String(session.expires_in),
+      expires_at: String(session.expires_at),
+      refresh_token: session.refresh_token,
+      token_type: "bearer",
+      type,
+    });
+    return c.redirect(`${redirectTo}#${fragment.toString()}`, 302);
+  } catch (err) {
+    const mapped = err instanceof GotrueError ? err : errors.internal("Verification failed");
+    const fragment = new URLSearchParams({
+      error: mapped.errorCode,
+      error_code: mapped.errorCode,
+      error_description: mapped.message,
+    });
+    return c.redirect(`${redirectTo}#${fragment.toString()}`, 302);
+  }
 });
 
 /** POST /logout — revokes the current session. Always 204, like GoTrue. */

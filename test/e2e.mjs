@@ -161,5 +161,117 @@ check("a second anonymous sign-in gets a distinct user",
   secondAnon.data?.user?.id && secondAnon.data.user.id !== anonIn.data?.user?.id,
   secondAnon.error?.message);
 
+// --- magic link / email OTP -------------------------------------------
+// The console mailer prints the message to the dev server log; reading the
+// code back from there keeps the test on the same path a real inbox would.
+const { readFileSync } = await import("node:fs");
+const LOG = process.env.FLARES_LOG ?? "/tmp/wd.log";
+
+function latestCodeFor(address) {
+  let log;
+  try {
+    log = readFileSync(LOG, "utf8");
+  } catch {
+    return null;
+  }
+  const blocks = log.split("[mailer:console]").filter((b) => b.includes(`to=${address}`));
+  const last = blocks.at(-1);
+  return last?.match(/\b(\d{6})\b/)?.[1] ?? null;
+}
+
+const otpEmail = `otp-${crypto.randomUUID()}@example.com`;
+const otpClient = createClient(URL, ANON, {
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+});
+
+const otpRequest = await otpClient.auth.signInWithOtp({ email: otpEmail });
+check("signInWithOtp accepts a new address", !otpRequest.error, otpRequest.error?.message);
+
+await new Promise((r) => setTimeout(r, 400));
+const code = latestCodeFor(otpEmail);
+check("a six-digit code was emailed", Boolean(code), `log=${LOG}`);
+
+if (code) {
+  const wrongCode = await otpClient.auth.verifyOtp({
+    email: otpEmail,
+    token: code === "000000" ? "000001" : "000000",
+    type: "email",
+  });
+  check("a wrong code is rejected", Boolean(wrongCode.error), JSON.stringify(wrongCode.data));
+
+  const verified = await otpClient.auth.verifyOtp({ email: otpEmail, token: code, type: "email" });
+  check("verifyOtp returns a session", Boolean(verified.data?.session), verified.error?.message);
+  check("OTP sign-in confirms the email",
+    Boolean(verified.data?.user?.email_confirmed_at), JSON.stringify(verified.data?.user));
+  check("OTP user carries the right email", verified.data?.user?.email === otpEmail);
+
+  const replayCode = await otpClient.auth.verifyOtp({
+    email: otpEmail,
+    token: code,
+    type: "email",
+  });
+  check("a spent code cannot be reused", Boolean(replayCode.error), JSON.stringify(replayCode.data));
+}
+
+// A second request for a known address must supersede the previous code.
+await otpClient.auth.signInWithOtp({ email: otpEmail });
+await new Promise((r) => setTimeout(r, 400));
+const secondCode = latestCodeFor(otpEmail);
+check("a repeat request issues a different code", secondCode && secondCode !== code,
+  `${code} -> ${secondCode}`);
+
+// create_user: false must not register an unknown address.
+const unknown = `nobody-${crypto.randomUUID()}@example.com`;
+const noCreate = await otpClient.auth.signInWithOtp({
+  email: unknown,
+  options: { shouldCreateUser: false },
+});
+check("shouldCreateUser:false still answers 200", !noCreate.error, noCreate.error?.message);
+check("shouldCreateUser:false sends nothing", latestCodeFor(unknown) === null);
+
+// --- password recovery -------------------------------------------------
+const recovery = await otpClient.auth.resetPasswordForEmail(email);
+check("resetPasswordForEmail succeeds", !recovery.error, recovery.error?.message);
+await new Promise((r) => setTimeout(r, 400));
+check("a recovery code was emailed", Boolean(latestCodeFor(email)));
+
+const unknownRecovery = await otpClient.auth.resetPasswordForEmail(
+  `ghost-${crypto.randomUUID()}@example.com`,
+);
+check("recovery does not reveal unknown addresses", !unknownRecovery.error,
+  unknownRecovery.error?.message);
+
+// --- emailed link (GET /verify) ---------------------------------------
+const linkEmail = `link-${crypto.randomUUID()}@example.com`;
+await otpClient.auth.signInWithOtp({ email: linkEmail });
+await new Promise((r) => setTimeout(r, 400));
+const logText = (() => {
+  try {
+    return readFileSync(LOG, "utf8");
+  } catch {
+    return "";
+  }
+})();
+const linkBlock = logText.split("[mailer:console]").filter((b) => b.includes(`to=${linkEmail}`)).at(-1);
+const link = linkBlock?.match(/(http:\/\/\S*\/verify\?\S+)/)?.[1];
+check("the email contains a verify link", Boolean(link), linkBlock?.slice(0, 200));
+
+if (link) {
+  const res = await fetch(link, { redirect: "manual" });
+  check("GET /verify redirects", res.status === 302, `status=${res.status}`);
+  const location = res.headers.get("location") ?? "";
+  const fragment = new URLSearchParams(location.split("#")[1] ?? "");
+  check("tokens are returned in the URL fragment",
+    Boolean(fragment.get("access_token") && fragment.get("refresh_token")), location);
+  check("the fragment declares a bearer token", fragment.get("token_type") === "bearer");
+
+  const replayLink = await fetch(link, { redirect: "manual" });
+  const replayFragment = new URLSearchParams(
+    (replayLink.headers.get("location") ?? "").split("#")[1] ?? "",
+  );
+  check("a spent link redirects with an error", Boolean(replayFragment.get("error")),
+    replayLink.headers.get("location") ?? "");
+}
+
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);

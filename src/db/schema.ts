@@ -141,4 +141,45 @@ export const refreshToken = sqliteTable(
   ],
 );
 
-export const schema = { user, session, account, verification, jwks, refreshToken };
+/**
+ * One-time tokens behind magic links, email OTP and password recovery.
+ *
+ * better-auth ships magic-link and email-otp plugins, but they own their own
+ * endpoints and token formats. GoTrue's `/verify` accepts either a `token`
+ * (paired with the email) or a `token_hash` lifted straight out of the emailed
+ * link, across several `type` values — so the tokens are minted here instead,
+ * where that contract can be matched exactly.
+ */
+export const oneTimeToken = sqliteTable(
+  "one_time_token",
+  {
+    id: text("id").primaryKey(),
+    userId: text("userId")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    /** sha256(`${email}:${token}`), hex. Only the hash is stored. */
+    tokenHash: text("tokenHash").notNull(),
+    /** magiclink | signup | recovery | email | email_change | invite */
+    type: text("type").notNull(),
+    redirectTo: text("redirectTo"),
+    expiresAt: integer("expiresAt", { mode: "timestamp" }).notNull(),
+    consumedAt: integer("consumedAt", { mode: "timestamp" }),
+    createdAt: integer("createdAt", { mode: "timestamp" }).notNull(),
+  },
+  (t) => [
+    uniqueIndex("one_time_token_hash_unique").on(t.tokenHash),
+    index("one_time_token_email_type_idx").on(t.email, t.type),
+    index("one_time_token_userId_idx").on(t.userId),
+  ],
+);
+
+export const schema = {
+  user,
+  session,
+  account,
+  verification,
+  jwks,
+  refreshToken,
+  oneTimeToken,
+};

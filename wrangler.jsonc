@@ -23,8 +23,17 @@
     "ALLOWED_ORIGINS": "*",
     "MAILER_AUTOCONFIRM": "true",
     "DISABLE_SIGNUP": "false",
-    "ENABLE_ANONYMOUS": "true"
+    "ENABLE_ANONYMOUS": "true",
+    // "console" prints the message to the dev log. Switch to "cloudflare"
+    // only after onboarding a domain: `wrangler email sending enable <domain>`,
+    // then uncomment the send_email binding below and set MAILER_FROM.
+    "MAILER_BACKEND": "console",
+    "SITE_URL": "http://localhost:3000",
+    "OTP_EXPIRY_MINUTES": "60"
   }
+  // "send_email": [{ "name": "EMAIL" }],
+  // "vars": { "MAILER_FROM": "auth@yourdomain.com", "MAILER_FROM_NAME": "Flares" }
+  //
   // Secrets (set via `wrangler secret put`, or .dev.vars locally):
   //   BETTER_AUTH_SECRET, ANON_KEY, SERVICE_ROLE_KEY
 }

@@ -158,6 +158,19 @@ export async function rotateSession(
   };
 }
 
+/**
+ * Starts a session for a user the shim has already authenticated by other
+ * means (a consumed magic link or OTP). better-auth exposes no public API for
+ * "sign in as this user id", so this drops to the internal adapter — the same
+ * call its own sign-in endpoints make.
+ */
+export async function startSession(auth: Auth, userId: string): Promise<string> {
+  const ctx = await auth.$context;
+  const created = await ctx.internalAdapter.createSession(userId);
+  if (!created?.token) throw errors.internal("Failed to create session");
+  return created.token;
+}
+
 /** Revokes every refresh token bound to a session, then drops the session. */
 export async function revokeSession(db: Db, sessionId: string): Promise<void> {
   await db
