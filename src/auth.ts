@@ -1,0 +1,94 @@
+import { betterAuth } from "better-auth";
+import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { jwt } from "better-auth/plugins/jwt";
+import { drizzle } from "drizzle-orm/d1";
+
+import type { Env } from "./env";
+import { schema } from "./db/schema";
+
+export const BASE_PATH = "/auth/v1";
+
+export type Auth = ReturnType<typeof createAuth>;
+
+/**
+ * D1 bindings only exist inside `fetch()`, so the auth instance is built per
+ * request rather than at module scope. Construction is cheap (no I/O); the
+ * signing keys are read from the `jwks` table lazily on first sign.
+ */
+export function createAuth(env: Env) {
+  const db = drizzle(env.DB, { schema });
+  const issuer = env.JWT_ISS ?? `${env.GOTRUE_URL}${BASE_PATH}`;
+  const audience = env.JWT_AUD ?? "authenticated";
+  const expiresIn = Number(env.JWT_EXP ?? 3600);
+
+  return betterAuth({
+    database: drizzleAdapter(db, { provider: "sqlite", schema }),
+    secret: env.BETTER_AUTH_SECRET,
+    baseURL: env.GOTRUE_URL,
+    basePath: BASE_PATH,
+
+    emailAndPassword: {
+      enabled: true,
+      // GoTrue's own minimum. Overridable per deployment later.
+      minPasswordLength: 6,
+      requireEmailVerification: env.MAILER_AUTOCONFIRM !== "true",
+    },
+
+    // Declared so better-auth persists and returns these columns; the GoTrue
+    // shim reads them when shaping user/session responses and JWT claims.
+    user: {
+      additionalFields: {
+        aud: { type: "string", required: false, input: false, defaultValue: "authenticated" },
+        role: { type: "string", required: false, input: false, defaultValue: "authenticated" },
+        phone: { type: "string", required: false, input: false },
+        emailConfirmedAt: { type: "date", required: false, input: false },
+        phoneConfirmedAt: { type: "date", required: false, input: false },
+        lastSignInAt: { type: "date", required: false, input: false },
+        bannedUntil: { type: "date", required: false, input: false },
+        deletedAt: { type: "date", required: false, input: false },
+        isSsoUser: { type: "boolean", required: false, input: false, defaultValue: false },
+        appMetadata: { type: "string", required: false, input: false, defaultValue: "{}" },
+        userMetadata: { type: "string", required: false, input: false, defaultValue: "{}" },
+      },
+    },
+
+    plugins: [
+      jwt({
+        jwks: {
+          keyPairConfig: { alg: "ES256" },
+          // Resolved against basePath, so the public URL is
+          // /auth/v1/.well-known/jwks.json — where supabase-js looks.
+          jwksPath: "/.well-known/jwks.json",
+        },
+        jwt: {
+          issuer,
+          audience,
+          expirationTime: `${expiresIn}s`,
+          getSubject: ({ user }) => user.id,
+          definePayload: ({ user, session }) => ({
+            // Claim set mirrors GoTrue's AccessTokenClaims.
+            aud: (user.aud as string) ?? audience,
+            role: (user.role as string) ?? "authenticated",
+            email: user.email ?? "",
+            phone: (user.phone as string) ?? "",
+            app_metadata: parseJson(user.appMetadata),
+            user_metadata: parseJson(user.userMetadata),
+            is_anonymous: Boolean(user.isAnonymous),
+            session_id: session.id,
+            aal: "aal1",
+          }),
+        },
+      }),
+    ],
+  });
+}
+
+function parseJson(value: unknown): Record<string, unknown> {
+  if (typeof value !== "string" || value.length === 0) return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}

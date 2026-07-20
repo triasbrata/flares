@@ -1,0 +1,5 @@
+# Copy to .dev.vars and fill in. Never commit .dev.vars.
+# Generate with: openssl rand -base64 32
+BETTER_AUTH_SECRET=
+ANON_KEY=
+SERVICE_ROLE_KEY=

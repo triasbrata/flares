@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "superflare",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "superflare-auth",
+      // Replace with the id printed by `wrangler d1 create superflare-auth`.
+      "database_id": "REPLACE_ME",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "GOTRUE_URL": "http://localhost:8787",
+    "JWT_AUD": "authenticated",
+    "JWT_EXP": "3600",
+    "ALLOWED_ORIGINS": "*",
+    "MAILER_AUTOCONFIRM": "true",
+    "DISABLE_SIGNUP": "false"
+  }
+  // Secrets (set via `wrangler secret put`, or .dev.vars locally):
+  //   BETTER_AUTH_SECRET, ANON_KEY, SERVICE_ROLE_KEY
+}
