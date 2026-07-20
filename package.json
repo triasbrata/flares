@@ -1,5 +1,5 @@
 {
-  "name": "superflare",
+  "name": "flares",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -8,8 +8,8 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
-    "db:migrate:local": "wrangler d1 migrations apply gotrue --local",
-    "db:migrate:remote": "wrangler d1 migrations apply gotrue --remote",
+    "db:migrate:local": "wrangler d1 migrations apply flares-auth --local",
+    "db:migrate:remote": "wrangler d1 migrations apply flares-auth --remote",
     "test": "vitest run"
   },
   "dependencies": {

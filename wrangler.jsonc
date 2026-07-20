@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "superflare",
+  "name": "flares",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-01",
   "compatibility_flags": ["nodejs_compat"],
@@ -10,8 +10,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "superflare-auth",
-      // Replace with the id printed by `wrangler d1 create superflare-auth`.
+      "database_name": "flares-auth",
+      // Replace with the id printed by `wrangler d1 create flares-auth`.
       "database_id": "REPLACE_ME",
       "migrations_dir": "migrations"
     }

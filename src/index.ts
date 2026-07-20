@@ -45,7 +45,7 @@ app.onError((err, c) => errorResponse(c, err));
 app.get("/health", (c) => c.json({ status: "ok" }));
 
 app.get(`${BASE_PATH}/health`, (c) =>
-  c.json({ version: "superflare", name: "GoTrue", description: "GoTrue-compatible auth" }),
+  c.json({ version: "flares", name: "GoTrue", description: "GoTrue-compatible auth" }),
 );
 
 app.get(`${BASE_PATH}/settings`, (c) => c.json(buildSettings(c.env)));
