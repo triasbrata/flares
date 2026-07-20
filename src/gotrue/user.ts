@@ -1,6 +1,19 @@
-import type { user as userTable } from "../db/schema";
+import type { account as accountTable, user as userTable } from "../db/schema";
 
 type UserRow = typeof userTable.$inferSelect;
+type AccountRow = typeof accountTable.$inferSelect;
+
+/** GoTrue's identity JSON — one entry per linked sign-in method. */
+export interface GotrueIdentity {
+  identity_id: string;
+  id: string;
+  user_id: string;
+  identity_data: Record<string, unknown>;
+  provider: string;
+  last_sign_in_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
 
 /** GoTrue's user JSON, as consumed by `@supabase/auth-js`. */
 export interface GotrueUser {
@@ -15,7 +28,7 @@ export interface GotrueUser {
   last_sign_in_at: string | null;
   app_metadata: Record<string, unknown>;
   user_metadata: Record<string, unknown>;
-  identities: unknown[];
+  identities: GotrueIdentity[];
   created_at: string;
   updated_at: string;
   is_anonymous: boolean;
@@ -36,7 +49,32 @@ function iso(value: Date | null | undefined): string | null {
   return value ? new Date(value).toISOString() : null;
 }
 
-export function toGotrueUser(row: UserRow): GotrueUser {
+/**
+ * better-auth records the credential provider as "credential"; GoTrue calls
+ * that identity "email".
+ */
+function providerName(providerId: string): string {
+  return providerId === "credential" ? "email" : providerId;
+}
+
+export function toGotrueIdentity(row: AccountRow, user: UserRow): GotrueIdentity {
+  return {
+    identity_id: row.id,
+    id: row.accountId,
+    user_id: row.userId,
+    identity_data: {
+      email: user.isAnonymous ? "" : (user.email ?? ""),
+      sub: row.accountId,
+      ...parseJson(user.userMetadata),
+    },
+    provider: providerName(row.providerId),
+    last_sign_in_at: iso(user.lastSignInAt),
+    created_at: new Date(row.createdAt).toISOString(),
+    updated_at: new Date(row.updatedAt).toISOString(),
+  };
+}
+
+export function toGotrueUser(row: UserRow, accounts: AccountRow[] = []): GotrueUser {
   const emailConfirmedAt = iso(row.emailConfirmedAt);
   const phoneConfirmedAt = iso(row.phoneConfirmedAt);
 
@@ -56,7 +94,7 @@ export function toGotrueUser(row: UserRow): GotrueUser {
     last_sign_in_at: iso(row.lastSignInAt),
     app_metadata: parseJson(row.appMetadata),
     user_metadata: parseJson(row.userMetadata),
-    identities: [],
+    identities: accounts.map((a) => toGotrueIdentity(a, row)),
     created_at: new Date(row.createdAt).toISOString(),
     updated_at: new Date(row.updatedAt).toISOString(),
     is_anonymous: Boolean(row.isAnonymous),

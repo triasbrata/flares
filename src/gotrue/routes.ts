@@ -3,7 +3,11 @@ import { Hono } from "hono";
 
 import { BASE_PATH, createDb, type Auth, type Db } from "../auth";
 import type { Env } from "../env";
-import { session as sessionTable, user as userTable } from "../db/schema";
+import {
+  account as accountTable,
+  session as sessionTable,
+  user as userTable,
+} from "../db/schema";
 import { bearerFrom, verifyAccessToken } from "../lib/jwt";
 import { errors, GotrueError } from "./errors";
 import {
@@ -25,7 +29,13 @@ import {
   startFlow,
 } from "./oauth";
 import { enforceRateLimit } from "../lib/ratelimit";
-import { issueSession, revokeSession, rotateSession, startSession } from "./session";
+import {
+  issueSession,
+  revokeSession,
+  revokeUserSessions,
+  rotateSession,
+  startSession,
+} from "./session";
 import { toGotrueUser, parseJson } from "./user";
 
 type Vars = { auth: Auth; db: Db };
@@ -139,6 +149,13 @@ async function loadUser(db: Db, id: string) {
   const row = await db.query.user.findFirst({ where: eq(userTable.id, id) });
   if (!row) throw errors.notFound("user_not_found", "User not found");
   return row;
+}
+
+/** Builds the user payload, including its linked identities. */
+async function userResponse(db: Db, id: string) {
+  const row = await loadUser(db, id);
+  const accounts = await db.query.account.findMany({ where: eq(accountTable.userId, id) });
+  return toGotrueUser(row, accounts);
 }
 
 /** Resolves the caller from the `Authorization: Bearer <access token>` header. */
@@ -281,7 +298,7 @@ gotrue.post("/signup", async (c) => {
   // With email confirmation required, GoTrue answers with the bare user
   // object and no session; auth-js treats `session: null` as "check inbox".
   if (!result.token) {
-    return c.json(toGotrueUser(await loadUser(db, result.user.id)));
+    return c.json(await userResponse(db, result.user.id));
   }
 
   return c.json(await issueSession(auth, db, c.env, result.token));
@@ -350,7 +367,7 @@ gotrue.post("/token", async (c) => {
 /** GET /user — returns the caller's profile. */
 gotrue.get("/user", async (c) => {
   const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
-  return c.json(toGotrueUser(await loadUser(c.var.db, claims.sub)));
+  return c.json(await userResponse(c.var.db, claims.sub));
 });
 
 /** PUT /user — updates email, password, or `user_metadata`. */
@@ -407,7 +424,7 @@ gotrue.put("/user", async (c) => {
       .where(eq(userTable.id, claims.sub));
   }
 
-  return c.json(toGotrueUser(await loadUser(db, claims.sub)));
+  return c.json(await userResponse(db, claims.sub));
 });
 
 /**
@@ -747,11 +764,95 @@ gotrue.get("/callback", async (c) => {
   return c.redirect(`${flow.redirectTo}#${fragment.toString()}`, 302);
 });
 
-/** POST /logout — revokes the current session. Always 204, like GoTrue. */
+/**
+ * POST /logout?scope=global|local|others
+ *
+ * Always 204, like GoTrue — a sign-out must not fail in a way that leaves the
+ * client believing it is still signed in.
+ */
 gotrue.post("/logout", async (c) => {
   const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
-  if (claims.session_id) {
+  const scope = c.req.query("scope") ?? "global";
+
+  if (scope === "global") {
+    await revokeUserSessions(c.var.db, claims.sub);
+  } else if (scope === "others") {
+    await revokeUserSessions(c.var.db, claims.sub, { exceptSessionId: claims.session_id });
+  } else if (claims.session_id) {
     await revokeSession(c.var.db, claims.session_id);
   }
+
   return c.body(null, 204);
+});
+
+/**
+ * GET /user/identities/authorize — links another provider to the signed-in
+ * account, rather than signing in as a separate one.
+ */
+gotrue.get("/user/identities/authorize", async (c) => {
+  const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
+  const provider = c.req.query("provider");
+
+  if (!isSocialProvider(provider)) {
+    throw errors.badRequest("validation_failed", `Unsupported provider: ${provider ?? ""}`);
+  }
+  if (!providerEnabled(c.env, provider)) {
+    throw errors.badRequest(
+      "provider_disabled",
+      `Provider ${provider} is not enabled on this instance`,
+    );
+  }
+  if (!claims.session_id) {
+    throw errors.unauthorized("no_authorization", "This endpoint requires an active session");
+  }
+
+  const sessionRow = await c.var.db.query.session.findFirst({
+    where: eq(sessionTable.id, claims.session_id),
+  });
+  if (!sessionRow) {
+    throw errors.unauthorized("session_not_found", "Session not found");
+  }
+
+  const redirectTo = resolveRedirect(c.env, c.req.query("redirect_to"));
+  const flowId = await startFlow(c.var.db, {
+    provider,
+    redirectTo,
+    codeChallenge: c.req.query("code_challenge"),
+    codeChallengeMethod: c.req.query("code_challenge_method"),
+  });
+  const callback = `${c.env.GOTRUE_URL}${BASE_PATH}/callback?flow=${flowId}`;
+
+  // Linking runs as the current session, so better-auth attaches the new
+  // provider account to this user instead of creating another one.
+  const result = await c.var.auth.api.linkSocialAccount({
+    body: { provider, callbackURL: callback },
+    headers: new Headers({ authorization: `Bearer ${sessionRow.token}` }),
+  });
+  if (!result?.url) throw errors.internal("Provider did not return an authorization URL");
+  return c.redirect(result.url, 302);
+});
+
+/** DELETE /user/identities/:identityId — unlinks a provider. */
+gotrue.delete("/user/identities/:identityId", async (c) => {
+  const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
+  const identityId = c.req.param("identityId");
+
+  const ctx = await c.var.auth.$context;
+  const accounts = await ctx.internalAdapter.findAccounts(claims.sub);
+  const target = accounts.find((a) => a.id === identityId);
+  if (!target) {
+    throw errors.notFound("identity_not_found", "Identity not found");
+  }
+
+  // Removing the last way to sign in would strand the account.
+  const remaining = accounts.filter((a) => a.id !== identityId);
+  if (remaining.length === 0) {
+    throw errors.unprocessable(
+      "single_identity_not_deletable",
+      "User must have at least one identity after unlinking",
+    );
+  }
+
+  await ctx.internalAdapter.deleteAccount(identityId);
+  return c.json(await userResponse(c.var.db, claims.sub));
 });

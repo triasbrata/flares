@@ -179,3 +179,26 @@ export async function revokeSession(db: Db, sessionId: string): Promise<void> {
     .where(eq(refreshToken.sessionId, sessionId));
   await db.delete(sessionTable).where(eq(sessionTable.id, sessionId));
 }
+
+/**
+ * Revokes every session for a user, optionally sparing one.
+ *
+ * Backs `signOut({scope})`: "global" ends every session, "others" leaves the
+ * caller signed in. Already-issued access tokens stay valid until they expire
+ * — they are verified by signature, not looked up — so the practical bound on
+ * a global sign-out is JWT_EXP.
+ */
+export async function revokeUserSessions(
+  db: Db,
+  userId: string,
+  opts?: { exceptSessionId?: string },
+): Promise<void> {
+  const sessions = await db.query.session.findMany({
+    where: eq(sessionTable.userId, userId),
+  });
+
+  for (const row of sessions) {
+    if (opts?.exceptSessionId && row.id === opts.exceptSessionId) continue;
+    await revokeSession(db, row.id);
+  }
+}

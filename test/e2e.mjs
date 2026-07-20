@@ -512,5 +512,96 @@ const noGrant = await fetch(`${BASE_URL}/auth/v1/token?grant_type=wat`, {
 });
 check("an unknown grant_type is rejected", noGrant.status === 400, `status=${noGrant.status}`);
 
+// --- identities --------------------------------------------------------
+const idEmail = `ident-${crypto.randomUUID()}@example.com`;
+const idClient = client();
+const idSignUp = await idClient.auth.signUp({ email: idEmail, password: "identity-password" });
+await idClient.auth.setSession({
+  access_token: idSignUp.data.session.access_token,
+  refresh_token: idSignUp.data.session.refresh_token,
+});
+
+const withIdentities = await idClient.auth.getUser(idSignUp.data.session.access_token);
+const identities = withIdentities.data?.user?.identities ?? [];
+check("a password user reports one identity", identities.length === 1,
+  JSON.stringify(identities));
+check("the credential identity is reported as email", identities[0]?.provider === "email",
+  identities[0]?.provider);
+check("the identity carries its own id and user_id",
+  Boolean(identities[0]?.identity_id && identities[0]?.user_id === withIdentities.data.user.id),
+  JSON.stringify(identities[0]));
+
+const unlinkLast = await fetch(
+  `${BASE_URL}/auth/v1/user/identities/${identities[0]?.identity_id}`,
+  {
+    method: "DELETE",
+    headers: { apikey: ANON, authorization: `Bearer ${idSignUp.data.session.access_token}` },
+  },
+);
+check("unlinking the only identity is refused", unlinkLast.status === 422,
+  `status=${unlinkLast.status}`);
+
+const unlinkMissing = await fetch(`${BASE_URL}/auth/v1/user/identities/does-not-exist`, {
+  method: "DELETE",
+  headers: { apikey: ANON, authorization: `Bearer ${idSignUp.data.session.access_token}` },
+});
+check("unlinking an unknown identity is a 404", unlinkMissing.status === 404,
+  `status=${unlinkMissing.status}`);
+
+// --- sign-out scopes ---------------------------------------------------
+const scopeEmail = `scope-${crypto.randomUUID()}@example.com`;
+const scopePassword = "scope-test-password";
+await client().auth.signUp({ email: scopeEmail, password: scopePassword });
+
+async function freshSession() {
+  const res = await client().auth.signInWithPassword({
+    email: scopeEmail,
+    password: scopePassword,
+  });
+  return res.data.session;
+}
+
+const sessionA = await freshSession();
+const sessionB = await freshSession();
+
+const localOut = await fetch(`${BASE_URL}/auth/v1/logout?scope=local`, {
+  method: "POST",
+  headers: { apikey: ANON, authorization: `Bearer ${sessionA.access_token}` },
+});
+check("scope=local returns 204", localOut.status === 204, `status=${localOut.status}`);
+
+const aAfterLocal = await client().auth.refreshSession({ refresh_token: sessionA.refresh_token });
+check("scope=local ends its own session", Boolean(aAfterLocal.error));
+const bAfterLocal = await client().auth.refreshSession({ refresh_token: sessionB.refresh_token });
+check("scope=local leaves other sessions alone", !bAfterLocal.error, bAfterLocal.error?.message);
+
+const sessionC = await freshSession();
+const liveB = bAfterLocal.data.session;
+
+const othersOut = await fetch(`${BASE_URL}/auth/v1/logout?scope=others`, {
+  method: "POST",
+  headers: { apikey: ANON, authorization: `Bearer ${sessionC.access_token}` },
+});
+check("scope=others returns 204", othersOut.status === 204, `status=${othersOut.status}`);
+
+const bAfterOthers = await client().auth.refreshSession({ refresh_token: liveB.refresh_token });
+check("scope=others ends the other sessions", Boolean(bAfterOthers.error));
+const cAfterOthers = await client().auth.refreshSession({ refresh_token: sessionC.refresh_token });
+check("scope=others keeps the caller signed in", !cAfterOthers.error, cAfterOthers.error?.message);
+
+const liveC = cAfterOthers.data.session;
+const sessionD = await freshSession();
+const globalOut = await fetch(`${BASE_URL}/auth/v1/logout?scope=global`, {
+  method: "POST",
+  headers: { apikey: ANON, authorization: `Bearer ${liveC.access_token}` },
+});
+check("scope=global returns 204", globalOut.status === 204, `status=${globalOut.status}`);
+
+const cAfterGlobal = await client().auth.refreshSession({ refresh_token: liveC.refresh_token });
+const dAfterGlobal = await client().auth.refreshSession({ refresh_token: sessionD.refresh_token });
+check("scope=global ends every session",
+  Boolean(cAfterGlobal.error) && Boolean(dAfterGlobal.error),
+  JSON.stringify({ c: cAfterGlobal.error?.message, d: dAfterGlobal.error?.message }));
+
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
