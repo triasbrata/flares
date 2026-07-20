@@ -10,9 +10,25 @@ import { createClient } from "@supabase/supabase-js";
 const URL = process.env.FLARES_URL ?? "http://localhost:8787";
 const ANON = process.env.FLARES_ANON_KEY ?? "local-anon-key";
 
-const supabase = createClient(URL, ANON, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-});
+/**
+ * Email sends are rate limited per client IP. Without a distinct address per
+ * run the suite would poison itself: one run's sends would exhaust the next
+ * run's budget. `wrangler dev` sets no cf-connecting-ip, so the header is
+ * supplied here and every request in a run shares one synthetic address.
+ */
+const RUN_IP = `10.${Math.floor(Math.random() * 256)}.${Math.floor(Math.random() * 256)}.${Math.floor(Math.random() * 256)}`;
+const RUN_HEADERS = { "cf-connecting-ip": RUN_IP };
+/** The flood test deliberately exhausts a bucket, so it gets its own address. */
+const FLOOD_HEADERS = { "cf-connecting-ip": `10.255.${Math.floor(Math.random() * 256)}.${Math.floor(Math.random() * 256)}` };
+
+function client(extraHeaders = {}) {
+  return createClient(URL, ANON, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { headers: { ...RUN_HEADERS, ...extraHeaders } },
+  });
+}
+
+const supabase = client();
 
 let failures = 0;
 function check(name, ok, detail) {
@@ -73,10 +89,7 @@ const claimsResult = await supabase.auth.getClaims(session.access_token);
 check("getClaims verifies against JWKS", !claimsResult.error, claimsResult.error?.message);
 
 // --- authenticated read ------------------------------------------------
-const scoped = createClient(URL, ANON, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-  global: { headers: { Authorization: `Bearer ${session.access_token}` } },
-});
+const scoped = client({ Authorization: `Bearer ${session.access_token}` });
 const gotUser = await scoped.auth.getUser(session.access_token);
 check("getUser returns the caller", gotUser.data?.user?.email === email, gotUser.error?.message);
 
@@ -103,9 +116,7 @@ const stillValid = await supabase.auth.refreshSession({ refresh_token: firstSess
 check("an unrelated session survives the revocation", !stillValid.error, stillValid.error?.message);
 
 const live = stillValid.data.session;
-const liveClient = createClient(URL, ANON, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-});
+const liveClient = client();
 await liveClient.auth.setSession({
   access_token: live.access_token,
   refresh_token: live.refresh_token,
@@ -124,9 +135,7 @@ check("refresh token is dead after signOut", Boolean(afterSignOut.error),
   JSON.stringify(afterSignOut.data));
 
 // --- anonymous sign-in -------------------------------------------------
-const anonClient = createClient(URL, ANON, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-});
+const anonClient = client();
 const anonIn = await anonClient.auth.signInAnonymously({ options: { data: { seat: "12A" } } });
 check("signInAnonymously succeeds", !anonIn.error, anonIn.error?.message);
 check("anonymous user is flagged", anonIn.data?.user?.is_anonymous === true,
@@ -180,9 +189,7 @@ function latestCodeFor(address) {
 }
 
 const otpEmail = `otp-${crypto.randomUUID()}@example.com`;
-const otpClient = createClient(URL, ANON, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-});
+const otpClient = client();
 
 const otpRequest = await otpClient.auth.signInWithOtp({ email: otpEmail });
 check("signInWithOtp accepts a new address", !otpRequest.error, otpRequest.error?.message);
@@ -294,9 +301,7 @@ check("emailed links work without an apikey", verifyPublic.status === 302,
 
 // --- password change ---------------------------------------------------
 const pwEmail = `pw-${crypto.randomUUID()}@example.com`;
-const pwClient = createClient(URL, ANON, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-});
+const pwClient = client();
 const pwSignUp = await pwClient.auth.signUp({ email: pwEmail, password: "first-password-here" });
 await pwClient.auth.setSession({
   access_token: pwSignUp.data.session.access_token,
@@ -309,19 +314,17 @@ check("a too-short password is rejected", Boolean(shortPw.error), JSON.stringify
 const changed = await pwClient.auth.updateUser({ password: "second-password-here" });
 check("updateUser changes the password", !changed.error, changed.error?.message);
 
-const oldPw = await createClient(URL, ANON, { auth: { persistSession: false } })
+const oldPw = await client()
   .auth.signInWithPassword({ email: pwEmail, password: "first-password-here" });
 check("the old password stops working", Boolean(oldPw.error), JSON.stringify(oldPw.data));
 
-const newPw = await createClient(URL, ANON, { auth: { persistSession: false } })
+const newPw = await client()
   .auth.signInWithPassword({ email: pwEmail, password: "second-password-here" });
 check("the new password works", !newPw.error, newPw.error?.message);
 
 // --- recovery, end to end ----------------------------------------------
 const recoverEmail = `recover-${crypto.randomUUID()}@example.com`;
-const recoverClient = createClient(URL, ANON, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-});
+const recoverClient = client();
 await recoverClient.auth.signUp({ email: recoverEmail, password: "forgotten-password" });
 await recoverClient.auth.resetPasswordForEmail(recoverEmail);
 await new Promise((r) => setTimeout(r, 400));
@@ -345,7 +348,7 @@ if (recoverCode) {
   const reset = await recoverClient.auth.updateUser({ password: "brand-new-password" });
   check("a password can be set from a recovery session", !reset.error, reset.error?.message);
 
-  const afterReset = await createClient(URL, ANON, { auth: { persistSession: false } })
+  const afterReset = await client()
     .auth.signInWithPassword({ email: recoverEmail, password: "brand-new-password" });
   check("recovery completes end to end", !afterReset.error, afterReset.error?.message);
 }
@@ -368,7 +371,7 @@ if (magicCode) {
   const setPw = await recoverClient.auth.updateUser({ password: "chosen-later-password" });
   check("a passwordless user can set a password", !setPw.error, setPw.error?.message);
 
-  const usesIt = await createClient(URL, ANON, { auth: { persistSession: false } })
+  const usesIt = await client()
     .auth.signInWithPassword({ email: magicOnly, password: "chosen-later-password" });
   check("that password then works", !usesIt.error, usesIt.error?.message);
 }
@@ -376,9 +379,7 @@ if (magicCode) {
 // --- email change ------------------------------------------------------
 const changeFrom = `from-${crypto.randomUUID()}@example.com`;
 const changeTo = `to-${crypto.randomUUID()}@example.com`;
-const changeClient = createClient(URL, ANON, {
-  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-});
+const changeClient = client();
 const changeSignUp = await changeClient.auth.signUp({
   email: changeFrom,
   password: "some-password-here",
@@ -410,7 +411,7 @@ if (changeCode) {
   check("confirming applies the new address", confirmed.data?.user?.email === changeTo,
     confirmed.error?.message ?? confirmed.data?.user?.email);
 
-  const oldAddress = await createClient(URL, ANON, { auth: { persistSession: false } })
+  const oldAddress = await client()
     .auth.signInWithPassword({ email: changeFrom, password: "some-password-here" });
   check("the old address no longer signs in", Boolean(oldAddress.error),
     JSON.stringify(oldAddress.data));
@@ -422,7 +423,7 @@ let limited = false;
 for (let i = 0; i < 34; i++) {
   const res = await fetch(`${URL}/auth/v1/otp`, {
     method: "POST",
-    headers: { apikey: ANON, "content-type": "application/json" },
+    headers: { apikey: ANON, "content-type": "application/json", ...FLOOD_HEADERS },
     body: JSON.stringify({ email: floodTarget }),
   });
   if (res.status === 429) {
