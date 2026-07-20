@@ -4,6 +4,7 @@ import { cors } from "hono/cors";
 import { BASE_PATH, createAuth, type Auth } from "./auth";
 import type { Env } from "./env";
 import { errorResponse } from "./gotrue/errors";
+import { requireApiKey } from "./lib/apikey";
 import { gotrue } from "./gotrue/routes";
 import { buildSettings } from "./gotrue/settings";
 
@@ -40,6 +41,19 @@ app.use(`${BASE_PATH}/*`, async (c, next) => {
   c.set("auth", createAuth(c.env));
   await next();
 });
+
+// Exempt paths, and why each has to be:
+//   .well-known  JWKS must stay public — anything verifying a token reads it
+//   health       uptime probes hold no key
+//   verify       emailed links are opened by a browser, which sends no apikey
+app.use(
+  `${BASE_PATH}/*`,
+  requireApiKey([
+    `${BASE_PATH}/.well-known`,
+    `${BASE_PATH}/health`,
+    `${BASE_PATH}/verify`,
+  ]),
+);
 
 app.onError((err, c) => errorResponse(c, err));
 

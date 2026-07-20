@@ -15,6 +15,13 @@
       "when": 1784548977708,
       "tag": "0001_otp",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1784550603693,
+      "tag": "0002_gaps",
+      "breakpoints": true
     }
   ]
 }

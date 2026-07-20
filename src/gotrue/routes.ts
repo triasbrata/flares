@@ -14,6 +14,7 @@ import {
   issueOtp,
   type OtpType,
 } from "./otp";
+import { enforceRateLimit } from "../lib/ratelimit";
 import { issueSession, revokeSession, rotateSession, startSession } from "./session";
 import { toGotrueUser, parseJson } from "./user";
 
@@ -81,6 +82,49 @@ async function stampGotrueColumns(
   await db.update(userTable).set(patch).where(eq(userTable.id, userId));
 }
 
+/**
+ * Sets a password for a user identified only by a valid access token — the
+ * shape both `updateUser({password})` and the post-recovery reset need.
+ *
+ * better-auth's own change-password endpoint demands the current password,
+ * which a recovery flow by definition cannot supply, so this writes the
+ * credential account directly using better-auth's configured hasher.
+ */
+async function setPassword(
+  auth: Auth,
+  env: Env,
+  userId: string,
+  password: string,
+): Promise<void> {
+  const minLength = 6;
+  if (password.length < minLength) {
+    throw new GotrueError(
+      422,
+      "weak_password",
+      `Password should be at least ${minLength} characters`,
+    );
+  }
+
+  const ctx = await auth.$context;
+  const hashed = await ctx.password.hash(password);
+  const accounts = await ctx.internalAdapter.findAccounts(userId);
+  const credential = accounts.find((a) => a.providerId === "credential");
+
+  if (credential) {
+    await ctx.internalAdapter.updatePassword(userId, hashed);
+    return;
+  }
+
+  // Passwordless users (created through a magic link) have no credential
+  // account yet, so setting a password creates one.
+  await ctx.internalAdapter.linkAccount({
+    userId,
+    providerId: "credential",
+    accountId: userId,
+    password: hashed,
+  });
+}
+
 async function loadUser(db: Db, id: string) {
   const row = await db.query.user.findFirst({ where: eq(userTable.id, id) });
   if (!row) throw errors.notFound("user_not_found", "User not found");
@@ -92,6 +136,20 @@ async function requireClaims(auth: Auth, header: string | undefined) {
   const token = bearerFrom(header);
   if (!token) throw errors.unauthorized("no_authorization", "This endpoint requires a Bearer token");
   return verifyAccessToken(auth, token);
+}
+
+/**
+ * GoTrue's default is 30 emails per hour. Limiting per address stops one
+ * account being mail-bombed; limiting per client address stops one caller
+ * spraying many addresses. Both must pass.
+ */
+const EMAIL_RULE = { windowSeconds: 3600, max: 30 } as const;
+
+async function limitEmailSend(db: Db, c: { req: { header(name: string): string | undefined } }, address: string) {
+  const clientIp = c.req.header("cf-connecting-ip") ?? "unknown";
+  const message = "For security purposes, you can only request this after some time.";
+  await enforceRateLimit(db, `email:addr:${address.toLowerCase()}`, EMAIL_RULE, message);
+  await enforceRateLimit(db, `email:ip:${clientIp}`, EMAIL_RULE, message);
 }
 
 export const gotrue = new Hono<{ Bindings: Env; Variables: Vars }>();
@@ -244,16 +302,36 @@ gotrue.put("/user", async (c) => {
   const current = await loadUser(db, claims.sub);
 
   if (body.password) {
-    // Changing a password through better-auth needs the session, not the JWT,
-    // so it is applied via the session bound to this access token.
-    throw errors.unprocessable(
-      "validation_failed",
-      "Password updates are not supported yet",
-    );
+    await setPassword(auth, c.env, claims.sub, body.password);
   }
 
-  if (body.email && body.email !== current.email) {
-    throw errors.unprocessable("validation_failed", "Email updates are not supported yet");
+  if (body.email && body.email.toLowerCase() !== current.email.toLowerCase()) {
+    const nextEmail = body.email.toLowerCase();
+
+    const taken = await findUserByEmail(db, nextEmail);
+    if (taken) {
+      throw errors.unprocessable("email_exists", "A user with this email address already exists");
+    }
+
+    await enforceRateLimit(
+      db,
+      `email_change:${claims.sub}`,
+      { windowSeconds: 3600, max: 5 },
+      "For security purposes, you can only request this after some time.",
+    );
+
+    // The address is not switched here: it is parked until a token sent to it
+    // is verified, so a mistyped address cannot lock the account out.
+    await db
+      .update(userTable)
+      .set({ emailChange: nextEmail, updatedAt: new Date() })
+      .where(eq(userTable.id, claims.sub));
+
+    await issueOtp(db, c.env, {
+      userId: claims.sub,
+      email: nextEmail,
+      type: "email_change",
+    });
   }
 
   if (body.data) {
@@ -294,6 +372,8 @@ gotrue.post("/otp", async (c) => {
   }
 
   const email = body.email.toLowerCase();
+  await limitEmailSend(db, c, email);
+
   const existing = await findUserByEmail(db, email);
   const shouldCreate = body.create_user !== false;
 
@@ -332,6 +412,8 @@ gotrue.post("/recover", async (c) => {
     throw errors.unprocessable("validation_failed", "An email address is required");
   }
 
+  await limitEmailSend(c.var.db, c, body.email);
+
   const existing = await findUserByEmail(c.var.db, body.email);
   if (existing) {
     await issueOtp(c.var.db, c.env, {
@@ -355,6 +437,8 @@ gotrue.post("/resend", async (c) => {
   if (!isOtpType(body.type)) {
     throw errors.unprocessable("validation_failed", "Invalid type");
   }
+
+  await limitEmailSend(c.var.db, c, body.email);
 
   const existing = await findUserByEmail(c.var.db, body.email);
   if (existing) {
@@ -380,9 +464,31 @@ async function verifyAndStart(
 ) {
   const row = await consumeOtp(db, args);
 
+  if (row.type === "email_change") {
+    const target = await loadUser(db, row.userId);
+    // Only apply the address that is still parked on the account; a stale
+    // token must not resurrect an address the user has since changed again.
+    if (target.emailChange && target.emailChange === row.email) {
+      const taken = await findUserByEmail(db, row.email);
+      if (taken && taken.id !== row.userId) {
+        throw errors.unprocessable("email_exists", "A user with this email address already exists");
+      }
+      await db
+        .update(userTable)
+        .set({
+          email: row.email,
+          emailChange: null,
+          emailVerified: true,
+          emailConfirmedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(userTable.id, row.userId));
+    }
+  }
+
   // Verifying a link proves control of the address, so confirm it here rather
   // than relying on the instance-wide autoconfirm setting.
-  if (row.type !== "recovery") {
+  if (row.type !== "recovery" && row.type !== "email_change") {
     await db
       .update(userTable)
       .set({ emailVerified: true, emailConfirmedAt: new Date(), updatedAt: new Date() })

@@ -273,5 +273,164 @@ if (link) {
     replayLink.headers.get("location") ?? "");
 }
 
+// --- apikey enforcement ------------------------------------------------
+const noKey = await fetch(`${URL}/auth/v1/settings`);
+check("a request without an apikey is rejected", noKey.status === 401, `status=${noKey.status}`);
+
+const badKey = await fetch(`${URL}/auth/v1/settings`, { headers: { apikey: "nope" } });
+check("a wrong apikey is rejected", badKey.status === 401, `status=${badKey.status}`);
+
+const goodKey = await fetch(`${URL}/auth/v1/settings`, { headers: { apikey: ANON } });
+check("the anon key is accepted", goodKey.status === 200, `status=${goodKey.status}`);
+
+const jwksPublic = await fetch(`${URL}/auth/v1/.well-known/jwks.json`);
+check("JWKS stays publicly readable", jwksPublic.status === 200, `status=${jwksPublic.status}`);
+
+const verifyPublic = await fetch(`${URL}/auth/v1/verify?token=bogus&type=magiclink`, {
+  redirect: "manual",
+});
+check("emailed links work without an apikey", verifyPublic.status === 302,
+  `status=${verifyPublic.status}`);
+
+// --- password change ---------------------------------------------------
+const pwEmail = `pw-${crypto.randomUUID()}@example.com`;
+const pwClient = createClient(URL, ANON, {
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+});
+const pwSignUp = await pwClient.auth.signUp({ email: pwEmail, password: "first-password-here" });
+await pwClient.auth.setSession({
+  access_token: pwSignUp.data.session.access_token,
+  refresh_token: pwSignUp.data.session.refresh_token,
+});
+
+const shortPw = await pwClient.auth.updateUser({ password: "abc" });
+check("a too-short password is rejected", Boolean(shortPw.error), JSON.stringify(shortPw.data));
+
+const changed = await pwClient.auth.updateUser({ password: "second-password-here" });
+check("updateUser changes the password", !changed.error, changed.error?.message);
+
+const oldPw = await createClient(URL, ANON, { auth: { persistSession: false } })
+  .auth.signInWithPassword({ email: pwEmail, password: "first-password-here" });
+check("the old password stops working", Boolean(oldPw.error), JSON.stringify(oldPw.data));
+
+const newPw = await createClient(URL, ANON, { auth: { persistSession: false } })
+  .auth.signInWithPassword({ email: pwEmail, password: "second-password-here" });
+check("the new password works", !newPw.error, newPw.error?.message);
+
+// --- recovery, end to end ----------------------------------------------
+const recoverEmail = `recover-${crypto.randomUUID()}@example.com`;
+const recoverClient = createClient(URL, ANON, {
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+});
+await recoverClient.auth.signUp({ email: recoverEmail, password: "forgotten-password" });
+await recoverClient.auth.resetPasswordForEmail(recoverEmail);
+await new Promise((r) => setTimeout(r, 400));
+
+const recoverCode = latestCodeFor(recoverEmail);
+check("a recovery code arrives", Boolean(recoverCode));
+
+if (recoverCode) {
+  const recovered = await recoverClient.auth.verifyOtp({
+    email: recoverEmail,
+    token: recoverCode,
+    type: "recovery",
+  });
+  check("the recovery code yields a session", Boolean(recovered.data?.session),
+    recovered.error?.message);
+
+  await recoverClient.auth.setSession({
+    access_token: recovered.data.session.access_token,
+    refresh_token: recovered.data.session.refresh_token,
+  });
+  const reset = await recoverClient.auth.updateUser({ password: "brand-new-password" });
+  check("a password can be set from a recovery session", !reset.error, reset.error?.message);
+
+  const afterReset = await createClient(URL, ANON, { auth: { persistSession: false } })
+    .auth.signInWithPassword({ email: recoverEmail, password: "brand-new-password" });
+  check("recovery completes end to end", !afterReset.error, afterReset.error?.message);
+}
+
+// A passwordless user must be able to acquire a password too.
+const magicOnly = `magic-${crypto.randomUUID()}@example.com`;
+await recoverClient.auth.signInWithOtp({ email: magicOnly });
+await new Promise((r) => setTimeout(r, 400));
+const magicCode = latestCodeFor(magicOnly);
+if (magicCode) {
+  const magicSession = await recoverClient.auth.verifyOtp({
+    email: magicOnly,
+    token: magicCode,
+    type: "email",
+  });
+  await recoverClient.auth.setSession({
+    access_token: magicSession.data.session.access_token,
+    refresh_token: magicSession.data.session.refresh_token,
+  });
+  const setPw = await recoverClient.auth.updateUser({ password: "chosen-later-password" });
+  check("a passwordless user can set a password", !setPw.error, setPw.error?.message);
+
+  const usesIt = await createClient(URL, ANON, { auth: { persistSession: false } })
+    .auth.signInWithPassword({ email: magicOnly, password: "chosen-later-password" });
+  check("that password then works", !usesIt.error, usesIt.error?.message);
+}
+
+// --- email change ------------------------------------------------------
+const changeFrom = `from-${crypto.randomUUID()}@example.com`;
+const changeTo = `to-${crypto.randomUUID()}@example.com`;
+const changeClient = createClient(URL, ANON, {
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+});
+const changeSignUp = await changeClient.auth.signUp({
+  email: changeFrom,
+  password: "some-password-here",
+});
+await changeClient.auth.setSession({
+  access_token: changeSignUp.data.session.access_token,
+  refresh_token: changeSignUp.data.session.refresh_token,
+});
+
+const takenEmail = await changeClient.auth.updateUser({ email: pwEmail });
+check("changing to a taken address is rejected", Boolean(takenEmail.error),
+  JSON.stringify(takenEmail.data));
+
+const requested = await changeClient.auth.updateUser({ email: changeTo });
+check("an email change is accepted", !requested.error, requested.error?.message);
+check("the address does not switch before confirmation",
+  requested.data?.user?.email === changeFrom, requested.data?.user?.email);
+
+await new Promise((r) => setTimeout(r, 400));
+const changeCode = latestCodeFor(changeTo);
+check("the confirmation goes to the new address", Boolean(changeCode));
+
+if (changeCode) {
+  const confirmed = await changeClient.auth.verifyOtp({
+    email: changeTo,
+    token: changeCode,
+    type: "email_change",
+  });
+  check("confirming applies the new address", confirmed.data?.user?.email === changeTo,
+    confirmed.error?.message ?? confirmed.data?.user?.email);
+
+  const oldAddress = await createClient(URL, ANON, { auth: { persistSession: false } })
+    .auth.signInWithPassword({ email: changeFrom, password: "some-password-here" });
+  check("the old address no longer signs in", Boolean(oldAddress.error),
+    JSON.stringify(oldAddress.data));
+}
+
+// --- rate limiting -----------------------------------------------------
+const floodTarget = `flood-${crypto.randomUUID()}@example.com`;
+let limited = false;
+for (let i = 0; i < 34; i++) {
+  const res = await fetch(`${URL}/auth/v1/otp`, {
+    method: "POST",
+    headers: { apikey: ANON, "content-type": "application/json" },
+    body: JSON.stringify({ email: floodTarget }),
+  });
+  if (res.status === 429) {
+    limited = true;
+    break;
+  }
+}
+check("repeated email requests are rate limited", limited);
+
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);

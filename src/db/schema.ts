@@ -26,6 +26,8 @@ export const user = sqliteTable(
     aud: text("aud").notNull().default("authenticated"),
     role: text("role").notNull().default("authenticated"),
     phone: text("phone"),
+    /** Address awaiting confirmation from an `email_change` token, if any. */
+    emailChange: text("emailChange"),
     emailConfirmedAt: integer("emailConfirmedAt", { mode: "timestamp" }),
     phoneConfirmedAt: integer("phoneConfirmedAt", { mode: "timestamp" }),
     lastSignInAt: integer("lastSignInAt", { mode: "timestamp" }),
@@ -174,6 +176,17 @@ export const oneTimeToken = sqliteTable(
   ],
 );
 
+/**
+ * Fixed-window counters for rate limiting. Kept in D1 rather than KV so a
+ * limit check is one atomic upsert with no extra binding.
+ */
+export const rateLimit = sqliteTable("rate_limit", {
+  key: text("key").primaryKey(),
+  count: integer("count").notNull(),
+  /** Unix milliseconds when the current window opened. */
+  windowStart: integer("windowStart").notNull(),
+});
+
 export const schema = {
   user,
   session,
@@ -182,4 +195,5 @@ export const schema = {
   jwks,
   refreshToken,
   oneTimeToken,
+  rateLimit,
 };
