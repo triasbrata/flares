@@ -24,6 +24,10 @@
     "MAILER_AUTOCONFIRM": "true",
     "DISABLE_SIGNUP": "false",
     "ENABLE_ANONYMOUS": "true",
+    "ENABLE_PHONE": "true",
+    // Cloudflare has no SMS product. "console" logs the message; set "twilio"
+    // plus SMS_ACCOUNT_SID / SMS_AUTH_TOKEN / SMS_FROM to send for real.
+    "SMS_BACKEND": "console",
     // "console" prints the message to the dev log. Switch to "cloudflare"
     // only after onboarding a domain: `wrangler email sending enable <domain>`,
     // then uncomment the send_email binding below and set MAILER_FROM.

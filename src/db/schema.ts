@@ -28,6 +28,8 @@ export const user = sqliteTable(
     phone: text("phone"),
     /** Address awaiting confirmation from an `email_change` token, if any. */
     emailChange: text("emailChange"),
+    /** Number awaiting confirmation from a `phone_change` token, if any. */
+    phoneChange: text("phoneChange"),
     emailConfirmedAt: integer("emailConfirmedAt", { mode: "timestamp" }),
     phoneConfirmedAt: integer("phoneConfirmedAt", { mode: "timestamp" }),
     lastSignInAt: integer("lastSignInAt", { mode: "timestamp" }),
@@ -159,10 +161,13 @@ export const oneTimeToken = sqliteTable(
     userId: text("userId")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
-    email: text("email").notNull(),
-    /** sha256(`${email}:${token}`), hex. Only the hash is stored. */
+    /** Email address or phone number the code was sent to. */
+    identifier: text("identifier").notNull(),
+    /** "email" or "sms" — which channel delivered it. */
+    channel: text("channel").notNull().default("email"),
+    /** sha256(`${identifier}:${token}`), hex. Only the hash is stored. */
     tokenHash: text("tokenHash").notNull(),
-    /** magiclink | signup | recovery | email | email_change | invite */
+    /** magiclink | signup | recovery | email | email_change | sms | phone_change | invite */
     type: text("type").notNull(),
     redirectTo: text("redirectTo"),
     expiresAt: integer("expiresAt", { mode: "timestamp" }).notNull(),
@@ -171,7 +176,7 @@ export const oneTimeToken = sqliteTable(
   },
   (t) => [
     uniqueIndex("one_time_token_hash_unique").on(t.tokenHash),
-    index("one_time_token_email_type_idx").on(t.email, t.type),
+    index("one_time_token_identifier_type_idx").on(t.identifier, t.type),
     index("one_time_token_userId_idx").on(t.userId),
   ],
 );

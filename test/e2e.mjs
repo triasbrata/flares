@@ -603,5 +603,105 @@ check("scope=global ends every session",
   Boolean(cAfterGlobal.error) && Boolean(dAfterGlobal.error),
   JSON.stringify({ c: cAfterGlobal.error?.message, d: dAfterGlobal.error?.message }));
 
+// --- phone ------------------------------------------------------------
+function latestSmsFor(number) {
+  let log;
+  try {
+    log = readFileSync(LOG, "utf8");
+  } catch {
+    return null;
+  }
+  const blocks = log.split("[sms:console]").filter((b) => b.includes(`to=${number}`));
+  return blocks.at(-1)?.match(/\b(\d{6})\b/)?.[1] ?? null;
+}
+
+const phoneNumber = `+1555${String(Math.floor(Math.random() * 10_000_000)).padStart(7, "0")}`;
+const phonePassword = "phone-account-password";
+const phoneClient = client();
+
+const phoneSignUp = await phoneClient.auth.signUp({
+  phone: phoneNumber,
+  password: phonePassword,
+});
+check("phone signUp succeeds", !phoneSignUp.error, phoneSignUp.error?.message);
+check("phone signUp returns no session yet", !phoneSignUp.data?.session,
+  JSON.stringify(phoneSignUp.data?.session));
+check("the user reports its phone number", phoneSignUp.data?.user?.phone === phoneNumber,
+  phoneSignUp.data?.user?.phone);
+check("a phone-only user reports no email", phoneSignUp.data?.user?.email === "",
+  JSON.stringify(phoneSignUp.data?.user?.email));
+
+const beforeConfirm = await client().auth.signInWithPassword({
+  phone: phoneNumber,
+  password: phonePassword,
+});
+check("an unconfirmed number cannot sign in", Boolean(beforeConfirm.error),
+  JSON.stringify(beforeConfirm.data?.session));
+
+await new Promise((r) => setTimeout(r, 400));
+const smsCode = latestSmsFor(phoneNumber);
+check("a code was sent by SMS", Boolean(smsCode), `log=${LOG}`);
+
+if (smsCode) {
+  const wrongSms = await phoneClient.auth.verifyOtp({
+    phone: phoneNumber,
+    token: smsCode === "000000" ? "000001" : "000000",
+    type: "sms",
+  });
+  check("a wrong SMS code is rejected", Boolean(wrongSms.error), JSON.stringify(wrongSms.data));
+
+  const confirmed = await phoneClient.auth.verifyOtp({
+    phone: phoneNumber,
+    token: smsCode,
+    type: "sms",
+  });
+  check("verifying the SMS code returns a session", Boolean(confirmed.data?.session),
+    confirmed.error?.message);
+  check("the number is marked confirmed", Boolean(confirmed.data?.user?.phone_confirmed_at),
+    JSON.stringify(confirmed.data?.user?.phone_confirmed_at));
+
+  const afterConfirm = await client().auth.signInWithPassword({
+    phone: phoneNumber,
+    password: phonePassword,
+  });
+  check("a confirmed number signs in with a password", !afterConfirm.error,
+    afterConfirm.error?.message);
+  check("phone sign-in claims are well formed",
+    afterConfirm.data?.session?.access_token?.split(".").length === 3);
+}
+
+// A second signup on the same number must be refused.
+const dupPhone = await client().auth.signUp({ phone: phoneNumber, password: "another-password" });
+check("a duplicate phone signup is rejected", Boolean(dupPhone.error),
+  JSON.stringify(dupPhone.data));
+
+// Passwordless phone OTP for a known number.
+const otpPhoneRes = await phoneClient.auth.signInWithOtp({ phone: phoneNumber });
+check("phone OTP request succeeds", !otpPhoneRes.error, otpPhoneRes.error?.message);
+await new Promise((r) => setTimeout(r, 400));
+const secondSms = latestSmsFor(phoneNumber);
+check("a fresh SMS code arrives", Boolean(secondSms) && secondSms !== smsCode,
+  `${smsCode} -> ${secondSms}`);
+
+if (secondSms) {
+  const smsSignIn = await phoneClient.auth.verifyOtp({
+    phone: phoneNumber,
+    token: secondSms,
+    type: "sms",
+  });
+  check("phone OTP sign-in returns a session", Boolean(smsSignIn.data?.session),
+    smsSignIn.error?.message);
+}
+
+const badNumber = await client().auth.signUp({ phone: "12", password: "short-number" });
+check("a malformed phone number is rejected", Boolean(badNumber.error),
+  JSON.stringify(badNumber.data));
+
+const phoneSettings = await (
+  await fetch(`${BASE_URL}/auth/v1/settings`, { headers: { apikey: ANON } })
+).json();
+check("settings advertise phone support", phoneSettings.external?.phone === true,
+  JSON.stringify(phoneSettings.external?.phone));
+
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);

@@ -13,11 +13,14 @@ import { errors, GotrueError } from "./errors";
 import {
   consumeOtp,
   createPasswordlessUser,
+  createPhoneUser,
   findUserByEmail,
+  findUserByPhone,
   isOtpType,
   issueOtp,
   type OtpType,
 } from "./otp";
+import { isValidPhone, normalizePhone } from "../lib/sms";
 import {
   attachAuthCode,
   exchangeAuthCode,
@@ -179,6 +182,52 @@ async function limitEmailSend(db: Db, c: { req: { header(name: string): string |
   await enforceRateLimit(db, `email:ip:${clientIp}`, EMAIL_RULE, message);
 }
 
+/** SMS costs money per message, so the ceiling is lower than for email. */
+const SMS_RULE = { windowSeconds: 3600, max: 10 } as const;
+
+async function limitSmsSend(
+  db: Db,
+  c: { req: { header(name: string): string | undefined } },
+  phone: string,
+) {
+  const clientIp = c.req.header("cf-connecting-ip") ?? "unknown";
+  const message = "For security purposes, you can only request this after some time.";
+  await enforceRateLimit(db, `sms:num:${normalizePhone(phone)}`, SMS_RULE, message);
+  await enforceRateLimit(db, `sms:ip:${clientIp}`, SMS_RULE, message);
+}
+
+/**
+ * Password sign-in for a phone-only account.
+ *
+ * better-auth's signInEmail is keyed on the email address, and a phone user's
+ * stored address is synthetic, so the credential is checked directly and the
+ * session started the same way the magic-link path does.
+ */
+async function signInWithPhone(
+  auth: Auth,
+  db: Db,
+  args: { phone: string; password: string },
+): Promise<string> {
+  const invalid = () => errors.invalidGrant("Invalid login credentials");
+
+  const target = await findUserByPhone(db, args.phone);
+  if (!target) throw invalid();
+
+  const ctx = await auth.$context;
+  const accounts = await ctx.internalAdapter.findAccounts(target.id);
+  const credential = accounts.find((a) => a.providerId === "credential");
+  if (!credential?.password) throw invalid();
+
+  const ok = await ctx.password.verify({ hash: credential.password, password: args.password });
+  if (!ok) throw invalid();
+
+  if (!target.phoneConfirmedAt) {
+    throw new GotrueError(400, "phone_not_confirmed", "Phone not confirmed");
+  }
+
+  return startSession(auth, target.id);
+}
+
 /**
  * Resolves `redirect_to` against the allowed set, falling back to SITE_URL.
  *
@@ -274,7 +323,38 @@ gotrue.post("/signup", async (c) => {
   }
 
   if (body.phone) {
-    throw errors.unprocessable("validation_failed", "Phone signups are not enabled");
+    if (c.env.ENABLE_PHONE !== "true") {
+      throw errors.unprocessable("phone_provider_disabled", "Phone signups are not enabled");
+    }
+    if (!isValidPhone(body.phone)) {
+      throw errors.unprocessable("validation_failed", "Invalid phone number format");
+    }
+
+    const phone = normalizePhone(body.phone);
+    const existingPhone = await findUserByPhone(db, phone);
+    if (existingPhone) {
+      throw errors.unprocessable("phone_exists", "User already registered");
+    }
+
+    await limitSmsSend(db, c, phone);
+    const createdPhone = await createPhoneUser(auth, db, { phone, password: body.password });
+
+    if (body.data) {
+      await db
+        .update(userTable)
+        .set({ userMetadata: JSON.stringify(body.data), updatedAt: new Date() })
+        .where(eq(userTable.id, createdPhone.id));
+    }
+
+    // A number is not confirmed until a code sent to it comes back, so the
+    // response carries the user but no session.
+    await issueOtp(db, c.env, {
+      userId: createdPhone.id,
+      identifier: phone,
+      type: "signup",
+      channel: "sms",
+    });
+    return c.json(await userResponse(db, createdPhone.id));
   }
   if (!body.password) {
     throw errors.unprocessable("validation_failed", "Signup requires a valid password");
@@ -318,8 +398,24 @@ gotrue.post("/token", async (c) => {
     .catch(() => ({}) as Record<string, string | undefined>);
 
   if (grantType === "password") {
-    if (!body.email) throw errors.invalidGrant("Invalid login credentials");
     if (!body.password) throw errors.invalidGrant("Invalid login credentials");
+
+    if (body.phone) {
+      if (c.env.ENABLE_PHONE !== "true") {
+        throw errors.invalidGrant("Invalid login credentials");
+      }
+      const sessionToken = await signInWithPhone(auth, db, {
+        phone: body.phone,
+        password: body.password,
+      });
+      await db
+        .update(userTable)
+        .set({ lastSignInAt: new Date() })
+        .where(eq(userTable.phone, normalizePhone(body.phone)));
+      return c.json(await issueSession(auth, db, c.env, sessionToken));
+    }
+
+    if (!body.email) throw errors.invalidGrant("Invalid login credentials");
 
     let result: Awaited<ReturnType<typeof auth.api.signInEmail>>;
     try {
@@ -377,6 +473,7 @@ gotrue.put("/user", async (c) => {
   const claims = await requireClaims(auth, c.req.header("authorization"));
   const body = await c.req.json<{
     email?: string;
+    phone?: string;
     password?: string;
     data?: Record<string, unknown>;
   }>().catch(() => ({}) as Record<string, never>);
@@ -411,8 +508,38 @@ gotrue.put("/user", async (c) => {
 
     await issueOtp(db, c.env, {
       userId: claims.sub,
-      email: nextEmail,
+      identifier: nextEmail,
       type: "email_change",
+    });
+  }
+
+  if (body.phone && normalizePhone(body.phone) !== (current.phone ?? "")) {
+    if (c.env.ENABLE_PHONE !== "true") {
+      throw errors.unprocessable("phone_provider_disabled", "Phone sign-ins are not enabled");
+    }
+    if (!isValidPhone(body.phone)) {
+      throw errors.unprocessable("validation_failed", "Invalid phone number format");
+    }
+
+    const nextPhone = normalizePhone(body.phone);
+    const taken = await findUserByPhone(db, nextPhone);
+    if (taken) {
+      throw errors.unprocessable("phone_exists", "User already registered");
+    }
+
+    await limitSmsSend(db, c, nextPhone);
+
+    // Parked, not applied — same reasoning as the email change above.
+    await db
+      .update(userTable)
+      .set({ phoneChange: nextPhone, updatedAt: new Date() })
+      .where(eq(userTable.id, claims.sub));
+
+    await issueOtp(db, c.env, {
+      userId: claims.sub,
+      identifier: nextPhone,
+      type: "phone_change",
+      channel: "sms",
     });
   }
 
@@ -447,7 +574,37 @@ gotrue.post("/otp", async (c) => {
     .catch(() => ({}) as Record<string, never>);
 
   if (body.phone) {
-    throw errors.unprocessable("validation_failed", "Phone sign-ins are not enabled");
+    if (c.env.ENABLE_PHONE !== "true") {
+      throw errors.unprocessable("phone_provider_disabled", "Phone sign-ins are not enabled");
+    }
+    if (!isValidPhone(body.phone)) {
+      throw errors.unprocessable("validation_failed", "Invalid phone number format");
+    }
+
+    const phone = normalizePhone(body.phone);
+    await limitSmsSend(db, c, phone);
+
+    const known = await findUserByPhone(db, phone);
+    if (!known && body.create_user === false) return c.json({});
+    if (!known && c.env.DISABLE_SIGNUP === "true") return c.json({});
+
+    const target = known ?? (await createPhoneUser(auth, db, { phone }));
+    if (body.data) {
+      const merged = { ...(known ? parseJson(known.userMetadata) : {}), ...body.data };
+      await db
+        .update(userTable)
+        .set({ userMetadata: JSON.stringify(merged), updatedAt: new Date() })
+        .where(eq(userTable.id, target.id));
+    }
+
+    await issueOtp(db, c.env, {
+      userId: target.id,
+      identifier: phone,
+      type: known ? "sms" : "signup",
+      channel: "sms",
+    });
+    // GoTrue answers phone OTP requests with a message id rather than {}.
+    return c.json({ message_id: crypto.randomUUID() });
   }
   if (!body.email) {
     throw errors.unprocessable("validation_failed", "An email address is required");
@@ -483,7 +640,7 @@ gotrue.post("/otp", async (c) => {
 
   await issueOtp(db, c.env, {
     userId,
-    email,
+    identifier: email,
     type,
     redirectTo: resolveRedirect(c.env, body.redirect_to),
   });
@@ -505,7 +662,7 @@ gotrue.post("/recover", async (c) => {
   if (existing) {
     await issueOtp(c.var.db, c.env, {
       userId: existing.id,
-      email: body.email,
+      identifier: body.email,
       type: "recovery",
       redirectTo: resolveRedirect(c.env, body.redirect_to),
     });
@@ -531,7 +688,7 @@ gotrue.post("/resend", async (c) => {
   if (existing) {
     await issueOtp(c.var.db, c.env, {
       userId: existing.id,
-      email: body.email,
+      identifier: body.email,
       type: body.type,
       redirectTo: resolveRedirect(c.env, body.redirect_to),
     });
@@ -547,23 +704,56 @@ async function verifyAndStart(
   auth: Auth,
   db: Db,
   env: Env,
-  args: { type: OtpType; token?: string; tokenHash?: string; email?: string },
+  args: {
+    type: OtpType;
+    token?: string;
+    tokenHash?: string;
+    identifier?: string;
+    channel?: "email" | "sms";
+  },
 ) {
   const row = await consumeOtp(db, args);
+
+  if (row.channel === "sms") {
+    // Confirm the number the code actually reached, and apply a pending
+    // phone change only if it is still the one parked on the account.
+    const target = await loadUser(db, row.userId);
+    const patch: Partial<typeof userTable.$inferInsert> = {
+      phoneConfirmedAt: new Date(),
+      lastSignInAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    if (row.type === "phone_change") {
+      if (target.phoneChange !== row.identifier) {
+        throw errors.forbidden("otp_expired", "Token is invalid or has expired");
+      }
+      const taken = await findUserByPhone(db, row.identifier);
+      if (taken && taken.id !== row.userId) {
+        throw errors.unprocessable("phone_exists", "User already registered");
+      }
+      patch.phone = row.identifier;
+      patch.phoneChange = null;
+    }
+
+    await db.update(userTable).set(patch).where(eq(userTable.id, row.userId));
+    const sessionToken = await startSession(auth, row.userId);
+    return { session: await issueSession(auth, db, env, sessionToken), row };
+  }
 
   if (row.type === "email_change") {
     const target = await loadUser(db, row.userId);
     // Only apply the address that is still parked on the account; a stale
     // token must not resurrect an address the user has since changed again.
-    if (target.emailChange && target.emailChange === row.email) {
-      const taken = await findUserByEmail(db, row.email);
+    if (target.emailChange && target.emailChange === row.identifier) {
+      const taken = await findUserByEmail(db, row.identifier);
       if (taken && taken.id !== row.userId) {
         throw errors.unprocessable("email_exists", "A user with this email address already exists");
       }
       await db
         .update(userTable)
         .set({
-          email: row.email,
+          email: row.identifier,
           emailChange: null,
           emailVerified: true,
           emailConfirmedAt: new Date(),
@@ -593,18 +783,26 @@ async function verifyAndStart(
 /** POST /verify — exchanges a code or token hash for a session. */
 gotrue.post("/verify", async (c) => {
   const body = await c.req
-    .json<{ type?: string; token?: string; token_hash?: string; email?: string }>()
+    .json<{
+      type?: string;
+      token?: string;
+      token_hash?: string;
+      email?: string;
+      phone?: string;
+    }>()
     .catch(() => ({}) as Record<string, never>);
 
   if (!isOtpType(body.type)) {
     throw errors.unprocessable("validation_failed", "Invalid type");
   }
 
+  const usesPhone = Boolean(body.phone) || body.type === "sms" || body.type === "phone_change";
   const { session } = await verifyAndStart(c.var.auth, c.var.db, c.env, {
     type: body.type,
     token: body.token,
     tokenHash: body.token_hash,
-    email: body.email,
+    identifier: usesPhone ? body.phone : body.email,
+    channel: usesPhone ? "sms" : "email",
   });
   return c.json(session);
 });

@@ -52,6 +52,7 @@ export function buildSettings(env: Env): Settings {
     external[provider] = ENABLED.has(provider);
   }
   external.anonymous_users = env.ENABLE_ANONYMOUS === "true";
+  external.phone = env.ENABLE_PHONE === "true";
   for (const provider of Object.keys(enabledProviders(env))) {
     external[provider] = true;
   }
@@ -61,7 +62,7 @@ export function buildSettings(env: Env): Settings {
     disable_signup: env.DISABLE_SIGNUP === "true",
     mailer_autoconfirm: env.MAILER_AUTOCONFIRM === "true",
     phone_autoconfirm: false,
-    sms_provider: "",
+    sms_provider: env.ENABLE_PHONE === "true" ? (env.SMS_BACKEND ?? "console") : "",
     saml_enabled: false,
   };
 }

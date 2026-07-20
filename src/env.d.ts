@@ -34,6 +34,14 @@ export interface Env {
   /** Minutes a magic link / OTP stays valid. GoTrue default is 60. */
   OTP_EXPIRY_MINUTES?: string;
 
+  /** "true" to accept phone signups and phone OTP. */
+  ENABLE_PHONE?: string;
+  /** "twilio" to send through Twilio; anything else logs instead. */
+  SMS_BACKEND?: string;
+  SMS_ACCOUNT_SID?: string;
+  SMS_AUTH_TOKEN?: string;
+  SMS_FROM?: string;
+
   /**
    * Social providers. A provider is offered only when both halves are set.
    * The redirect URI to register with each provider is

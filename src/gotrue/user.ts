@@ -45,6 +45,15 @@ export function parseJson(value: unknown): Record<string, unknown> {
   }
 }
 
+/** Reserved domain for the placeholder address on phone-only accounts. */
+const PHONE_EMAIL_SUFFIX = "@phone.flares.local";
+
+function publicEmail(row: UserRow): string {
+  if (row.isAnonymous) return "";
+  const email = row.email ?? "";
+  return email.endsWith(PHONE_EMAIL_SUFFIX) ? "" : email;
+}
+
 function iso(value: Date | null | undefined): string | null {
   return value ? new Date(value).toISOString() : null;
 }
@@ -63,7 +72,7 @@ export function toGotrueIdentity(row: AccountRow, user: UserRow): GotrueIdentity
     id: row.accountId,
     user_id: row.userId,
     identity_data: {
-      email: user.isAnonymous ? "" : (user.email ?? ""),
+      email: publicEmail(user),
       sub: row.accountId,
       ...parseJson(user.userMetadata),
     },
@@ -83,9 +92,9 @@ export function toGotrueUser(row: UserRow, accounts: AccountRow[] = []): GotrueU
     aud: row.aud,
     role: row.role,
     // GoTrue represents "no email" as an empty string, not null. Anonymous
-    // users still carry a synthetic address in the `user` table, which must
-    // not leak into the response.
-    email: row.isAnonymous ? "" : (row.email ?? ""),
+    // and phone-only users still carry a synthetic address in the `user`
+    // table, which must not leak into the response.
+    email: publicEmail(row),
     email_confirmed_at: emailConfirmedAt,
     phone: row.phone ?? "",
     phone_confirmed_at: phoneConfirmedAt,
