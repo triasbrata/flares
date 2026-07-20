@@ -75,6 +75,12 @@ export function createAuth(env: Env) {
       requireEmailVerification: env.MAILER_AUTOCONFIRM !== "true",
     },
 
+    session: {
+      additionalFields: {
+        aal: { type: "string", required: false, input: false, defaultValue: "aal1" },
+      },
+    },
+
     // Declared so better-auth persists and returns these columns; the GoTrue
     // shim reads them when shaping user/session responses and JWT claims.
     user: {
@@ -123,7 +129,10 @@ export function createAuth(env: Env) {
             user_metadata: parseJson(user.userMetadata),
             is_anonymous: Boolean(user.isAnonymous),
             session_id: session.id,
-            aal: "aal1",
+            aal: (session.aal as string) ?? "aal1",
+            // GoTrue reports which methods were used; clients read this to
+            // decide whether to prompt for a second factor.
+            amr: [{ method: session.aal === "aal2" ? "totp" : "password" }],
           }),
         },
       }),

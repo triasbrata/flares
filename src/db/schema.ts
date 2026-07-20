@@ -59,6 +59,12 @@ export const session = sqliteTable(
     updatedAt: integer("updatedAt", { mode: "timestamp" }).notNull(),
     ipAddress: text("ipAddress"),
     userAgent: text("userAgent"),
+    /**
+     * Authenticator assurance level for this session: "aal1" after a single
+     * factor, "aal2" once a second factor has been verified. Tracked per
+     * session, since one signed-in user can hold sessions at both levels.
+     */
+    aal: text("aal").notNull().default("aal1"),
     userId: text("userId")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
@@ -208,6 +214,44 @@ export const oauthFlow = sqliteTable(
   (t) => [uniqueIndex("oauth_flow_auth_code_unique").on(t.authCode)],
 );
 
+/** An enrolled second factor. Only TOTP is supported. */
+export const mfaFactor = sqliteTable(
+  "mfa_factor",
+  {
+    id: text("id").primaryKey(),
+    userId: text("userId")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    friendlyName: text("friendlyName"),
+    factorType: text("factorType").notNull().default("totp"),
+    /** "unverified" until a first correct code proves the app was set up. */
+    status: text("status").notNull().default("unverified"),
+    /** Base32 TOTP shared secret. */
+    secret: text("secret").notNull(),
+    createdAt: integer("createdAt", { mode: "timestamp" }).notNull(),
+    updatedAt: integer("updatedAt", { mode: "timestamp" }).notNull(),
+  },
+  (t) => [index("mfa_factor_userId_idx").on(t.userId)],
+);
+
+/**
+ * One attempt to satisfy a factor. Challenges are single-use and short-lived,
+ * so a captured code cannot be replayed against a fresh challenge.
+ */
+export const mfaChallenge = sqliteTable(
+  "mfa_challenge",
+  {
+    id: text("id").primaryKey(),
+    factorId: text("factorId")
+      .notNull()
+      .references(() => mfaFactor.id, { onDelete: "cascade" }),
+    expiresAt: integer("expiresAt", { mode: "timestamp" }).notNull(),
+    verifiedAt: integer("verifiedAt", { mode: "timestamp" }),
+    createdAt: integer("createdAt", { mode: "timestamp" }).notNull(),
+  },
+  (t) => [index("mfa_challenge_factorId_idx").on(t.factorId)],
+);
+
 /**
  * Fixed-window counters for rate limiting. Kept in D1 rather than KV so a
  * limit check is one atomic upsert with no extra binding.
@@ -228,5 +272,7 @@ export const schema = {
   refreshToken,
   oneTimeToken,
   oauthFlow,
+  mfaFactor,
+  mfaChallenge,
   rateLimit,
 };

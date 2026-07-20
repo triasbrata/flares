@@ -31,6 +31,15 @@ import {
   providerEnabled,
   startFlow,
 } from "./oauth";
+import {
+  createChallenge,
+  deleteFactor,
+  enrollTotp,
+  listFactors,
+  loadFactor,
+  toGotrueFactor,
+  verifyChallenge,
+} from "./mfa";
 import { enforceRateLimit } from "../lib/ratelimit";
 import {
   issueSession,
@@ -154,11 +163,15 @@ async function loadUser(db: Db, id: string) {
   return row;
 }
 
-/** Builds the user payload, including its linked identities. */
+/** Builds the user payload, including linked identities and enrolled factors. */
 async function userResponse(db: Db, id: string) {
   const row = await loadUser(db, id);
   const accounts = await db.query.account.findMany({ where: eq(accountTable.userId, id) });
-  return toGotrueUser(row, accounts);
+  const factors = await listFactors(db, id);
+  return {
+    ...toGotrueUser(row, accounts),
+    factors: factors.map(toGotrueFactor),
+  };
 }
 
 /** Resolves the caller from the `Authorization: Bearer <access token>` header. */
@@ -981,6 +994,85 @@ gotrue.post("/logout", async (c) => {
   }
 
   return c.body(null, 204);
+});
+
+/** POST /factors — enrols a TOTP factor. */
+gotrue.post("/factors", async (c) => {
+  const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
+  const body = await c.req
+    .json<{ friendly_name?: string; factor_type?: string; issuer?: string }>()
+    .catch(() => ({}) as Record<string, never>);
+
+  const factorType = body.factor_type ?? "totp";
+  if (factorType !== "totp") {
+    throw errors.unprocessable(
+      "validation_failed",
+      `Unsupported factor type: ${factorType}`,
+    );
+  }
+
+  const owner = await loadUser(c.var.db, claims.sub);
+  const enrolled = await enrollTotp(c.var.db, c.env, {
+    userId: claims.sub,
+    friendlyName: body.friendly_name,
+    accountLabel: owner.phone || owner.email || owner.id,
+  });
+  return c.json(enrolled);
+});
+
+/** POST /factors/:factorId/challenge — opens a verification window. */
+gotrue.post("/factors/:factorId/challenge", async (c) => {
+  const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
+  const factor = await loadFactor(c.var.db, claims.sub, c.req.param("factorId"));
+  return c.json(await createChallenge(c.var.db, factor.id));
+});
+
+/**
+ * POST /factors/:factorId/verify — checks a code and, on success, raises the
+ * current session to aal2 and returns a freshly signed session.
+ */
+gotrue.post("/factors/:factorId/verify", async (c) => {
+  const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
+  const body = await c.req
+    .json<{ challenge_id?: string; code?: string }>()
+    .catch(() => ({}) as Record<string, never>);
+
+  if (!body.challenge_id || !body.code) {
+    throw errors.unprocessable("validation_failed", "A challenge_id and code are required");
+  }
+
+  const factor = await loadFactor(c.var.db, claims.sub, c.req.param("factorId"));
+  await verifyChallenge(c.var.db, {
+    factor,
+    challengeId: body.challenge_id,
+    code: body.code,
+  });
+
+  if (!claims.session_id) {
+    throw errors.unauthorized("no_authorization", "This endpoint requires an active session");
+  }
+
+  await c.var.db
+    .update(sessionTable)
+    .set({ aal: "aal2", updatedAt: new Date() })
+    .where(eq(sessionTable.id, claims.session_id));
+
+  const sessionRow = await c.var.db.query.session.findFirst({
+    where: eq(sessionTable.id, claims.session_id),
+  });
+  if (!sessionRow) throw errors.unauthorized("session_not_found", "Session not found");
+
+  // A new access token is required: the old one still carries aal1, and it
+  // stays valid until it expires.
+  return c.json(await issueSession(c.var.auth, c.var.db, c.env, sessionRow.token));
+});
+
+/** DELETE /factors/:factorId — unenrols a factor. */
+gotrue.delete("/factors/:factorId", async (c) => {
+  const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
+  const factor = await loadFactor(c.var.db, claims.sub, c.req.param("factorId"));
+  await deleteFactor(c.var.db, factor.id);
+  return c.json({ id: factor.id });
 });
 
 /**

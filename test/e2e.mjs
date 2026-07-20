@@ -703,5 +703,132 @@ const phoneSettings = await (
 check("settings advertise phone support", phoneSettings.external?.phone === true,
   JSON.stringify(phoneSettings.external?.phone));
 
+// --- MFA (TOTP) --------------------------------------------------------
+// Codes are computed here with an independent implementation, so a bug that
+// affected both sign and verify would not cancel itself out.
+const { createHmac } = await import("node:crypto");
+
+function totpNow(secretBase32, at = Date.now()) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+  for (const char of secretBase32.toUpperCase().replace(/=+$/, "")) {
+    value = (value << 5) | alphabet.indexOf(char);
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+
+  const counter = Math.floor(at / 1000 / 30);
+  const buf = Buffer.alloc(8);
+  buf.writeUInt32BE(Math.floor(counter / 2 ** 32), 0);
+  buf.writeUInt32BE(counter >>> 0, 4);
+
+  const mac = createHmac("sha1", Buffer.from(bytes)).update(buf).digest();
+  const offset = mac[mac.length - 1] & 0x0f;
+  const binary =
+    ((mac[offset] & 0x7f) << 24) |
+    ((mac[offset + 1] & 0xff) << 16) |
+    ((mac[offset + 2] & 0xff) << 8) |
+    (mac[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, "0");
+}
+
+const mfaEmail = `mfa-${crypto.randomUUID()}@example.com`;
+const mfaClient = client();
+const mfaSignUp = await mfaClient.auth.signUp({ email: mfaEmail, password: "mfa-account-pass" });
+await mfaClient.auth.setSession({
+  access_token: mfaSignUp.data.session.access_token,
+  refresh_token: mfaSignUp.data.session.refresh_token,
+});
+
+function claimsOf(token) {
+  return JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+}
+
+check("a fresh session is aal1", claimsOf(mfaSignUp.data.session.access_token).aal === "aal1",
+  claimsOf(mfaSignUp.data.session.access_token).aal);
+
+const enrolled = await mfaClient.auth.mfa.enroll({
+  factorType: "totp",
+  friendlyName: "my-phone",
+});
+check("enrolling a TOTP factor succeeds", !enrolled.error, enrolled.error?.message);
+check("enrolment returns a secret", Boolean(enrolled.data?.totp?.secret));
+check("enrolment returns an otpauth URI",
+  (enrolled.data?.totp?.uri ?? "").startsWith("otpauth://totp/"), enrolled.data?.totp?.uri);
+
+const factorId = enrolled.data?.id;
+const secret = enrolled.data?.totp?.secret;
+
+const listed = await mfaClient.auth.mfa.listFactors();
+check("the factor is listed as unverified",
+  listed.data?.totp?.length === 0 || listed.data?.all?.[0]?.status === "unverified",
+  JSON.stringify(listed.data));
+
+const dupName = await mfaClient.auth.mfa.enroll({ factorType: "totp", friendlyName: "my-phone" });
+check("a duplicate friendly name is rejected", Boolean(dupName.error), JSON.stringify(dupName.data));
+
+const challenge = await mfaClient.auth.mfa.challenge({ factorId });
+check("a challenge can be opened", !challenge.error, challenge.error?.message);
+
+const wrongCode = await mfaClient.auth.mfa.verify({
+  factorId,
+  challengeId: challenge.data.id,
+  code: "000000",
+});
+check("a wrong TOTP code is rejected", Boolean(wrongCode.error), JSON.stringify(wrongCode.data));
+
+const goodChallenge = await mfaClient.auth.mfa.challenge({ factorId });
+const verified = await mfaClient.auth.mfa.verify({
+  factorId,
+  challengeId: goodChallenge.data.id,
+  code: totpNow(secret),
+});
+check("a correct TOTP code verifies", !verified.error, verified.error?.message);
+check("verification returns a new access token", Boolean(verified.data?.access_token));
+check("the new token is aal2", claimsOf(verified.data.access_token).aal === "aal2",
+  claimsOf(verified.data.access_token).aal);
+check("the token records the method used",
+  claimsOf(verified.data.access_token).amr?.[0]?.method === "totp",
+  JSON.stringify(claimsOf(verified.data.access_token).amr));
+
+const replayChallenge = await mfaClient.auth.mfa.verify({
+  factorId,
+  challengeId: goodChallenge.data.id,
+  code: totpNow(secret),
+});
+check("a spent challenge cannot be reused", Boolean(replayChallenge.error),
+  JSON.stringify(replayChallenge.data));
+
+const afterVerify = await mfaClient.auth.mfa.listFactors();
+check("the factor is now verified",
+  (afterVerify.data?.totp ?? []).some((f) => f.id === factorId),
+  JSON.stringify(afterVerify.data));
+
+// Another user must not be able to touch this factor.
+const strangerClient = client();
+const stranger = await strangerClient.auth.signUp({
+  email: `stranger-${crypto.randomUUID()}@example.com`,
+  password: "stranger-password",
+});
+const stolen = await fetch(`${BASE_URL}/auth/v1/factors/${factorId}/challenge`, {
+  method: "POST",
+  headers: { apikey: ANON, authorization: `Bearer ${stranger.data.session.access_token}` },
+});
+check("another user cannot challenge someone else's factor", stolen.status === 404,
+  `status=${stolen.status}`);
+
+const unenrolled = await mfaClient.auth.mfa.unenroll({ factorId });
+check("a factor can be unenrolled", !unenrolled.error, unenrolled.error?.message);
+
+const afterUnenroll = await mfaClient.auth.mfa.listFactors();
+check("the factor is gone after unenrolling",
+  !(afterUnenroll.data?.totp ?? []).some((f) => f.id === factorId),
+  JSON.stringify(afterUnenroll.data));
+
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
