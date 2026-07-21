@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # Placeholder provider credentials: this job never talks to Google or
+      # GitHub, it only checks the redirect this Worker builds. The live
+      # credentials are exercised by oauth-live.yml.
+      - name: Write .dev.vars
+        run: |
+          {
+            echo "BETTER_AUTH_SECRET=$(openssl rand -base64 32)"
+            echo "ANON_KEY=local-anon-key"
+            echo "SERVICE_ROLE_KEY=local-service-role-key"
+            echo "GOOGLE_CLIENT_ID=test-google-client-id"
+            echo "GOOGLE_CLIENT_SECRET=test-google-client-secret"
+            echo "GITHUB_CLIENT_ID=test-github-client-id"
+            echo "GITHUB_CLIENT_SECRET=test-github-client-secret"
+          } > .dev.vars
+
+      - run: pnpm db:migrate:local
+
+      - name: Start wrangler dev
+        run: |
+          pnpm dev > /tmp/wd.log 2>&1 &
+          for _ in $(seq 1 120); do
+            curl -sf http://localhost:8787/health >/dev/null && exit 0
+            sleep 1
+          done
+          echo "worker never came up"
+          cat /tmp/wd.log
+          exit 1
+
+      # The suite reads OTP codes back out of the dev log, exactly as an inbox
+      # would; FLARES_LOG already defaults to the path used above.
+      - run: pnpm test:e2e
+
+      - name: Dump worker log on failure
+        if: failure()
+        run: cat /tmp/wd.log
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Write .dev.vars
+        run: |
+          {
+            echo "BETTER_AUTH_SECRET=$(openssl rand -base64 32)"
+            echo "ANON_KEY=local-anon-key"
+            echo "SERVICE_ROLE_KEY=local-service-role-key"
+            echo "GOOGLE_CLIENT_ID=test-google-client-id"
+            echo "GOOGLE_CLIENT_SECRET=test-google-client-secret"
+            echo "GITHUB_CLIENT_ID=test-github-client-id"
+            echo "GITHUB_CLIENT_SECRET=test-github-client-secret"
+          } > .dev.vars
+
+      # Self-contained: brings up its own instrumented worker on :8901.
+      - run: pnpm test:coverage
+
+      - name: Enforce line coverage floor
+        env:
+          FLOOR: "78"
+        run: |
+          node -e '
+            const map = require("./coverage/coverage-final.json");
+            let total = 0, covered = 0;
+            for (const file of Object.values(map)) {
+              for (const hits of Object.values(file.s)) { total++; if (hits > 0) covered++; }
+            }
+            const pct = total ? (covered / total) * 100 : 0;
+            console.log(`lines ${covered}/${total} = ${pct.toFixed(2)}%`);
+            if (pct < Number(process.env.FLOOR)) {
+              console.error(`below the ${process.env.FLOOR}% floor`);
+              process.exit(1);
+            }
+          '
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage/
+          retention-days: 14

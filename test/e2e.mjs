@@ -452,8 +452,11 @@ check("/authorize redirects to the provider", authorize.status === 302,
 const providerUrl = new URL(authorize.headers.get("location") ?? "http://invalid.test");
 check("the redirect targets Google", providerUrl.hostname === "accounts.google.com",
   providerUrl.toString());
+// CI may run this against a Worker configured with a real Google client id,
+// so the expected value comes from the environment when one is supplied.
+const expectedGoogleClientId = process.env.GOOGLE_CLIENT_ID ?? "test-google-client-id";
 check("the provider request carries our client id",
-  providerUrl.searchParams.get("client_id") === "test-google-client-id",
+  providerUrl.searchParams.get("client_id") === expectedGoogleClientId,
   providerUrl.searchParams.get("client_id") ?? "");
 check("the provider redirect_uri points back at this Worker",
   providerUrl.searchParams.get("redirect_uri") === `${BASE_URL}/auth/v1/callback/google`,
