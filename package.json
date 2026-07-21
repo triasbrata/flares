@@ -10,7 +10,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate:local": "wrangler d1 migrations apply flares-auth --local",
     "db:migrate:remote": "wrangler d1 migrations apply flares-auth --remote",
-    "test:e2e": "node test/e2e.mjs"
+    "test:e2e": "node test/e2e.mjs",
+    "test:coverage": "node scripts/coverage/run.mjs"
   },
   "dependencies": {
     "better-auth": "1.6.23",
@@ -19,9 +20,15 @@
     "jose": "^6.2.3"
   },
   "devDependencies": {
+    "@babel/core": "^8.0.1",
+    "@babel/preset-typescript": "^8.0.1",
     "@cloudflare/workers-types": "^5.20260719.1",
     "@supabase/supabase-js": "2.110.7",
+    "babel-plugin-istanbul": "^8.0.0",
     "drizzle-kit": "^0.31.10",
+    "istanbul-lib-coverage": "^3.2.2",
+    "istanbul-lib-report": "^3.0.1",
+    "istanbul-reports": "^3.2.0",
     "typescript": "^5.9.0",
     "wrangler": "^4.112.0"
   }
