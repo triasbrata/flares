@@ -1,0 +1,213 @@
+# PROJECT_MAP.md — Flares source map
+
+Flares: single-project Supabase replacement on Cloudflare Workers (one
+deployed service = one project). Current surface: GoTrue-compatible auth.
+
+Retrieval-oriented map of the codebase. One section per file: purpose, key
+exports, and the concepts/keywords it owns. Keep in sync with every change
+(see CLAUDE.md "Mandatory documentation rule").
+
+Stack: Cloudflare Workers · Hono 4 · better-auth 1.6 · drizzle-orm (D1/SQLite)
+· jose (JWT) · supabase-js (e2e only).
+
+---
+
+## Entry & core
+
+### `src/index.ts` (~80 lines)
+Worker entry. Hono app wiring: CORS middleware (from `ALLOWED_ORIGINS`),
+per-request `createAuth`/`createDb` injection into context vars, API-key gate
+(`requireApiKey`) over `/auth/v1/*`, then mounts the `gotrue` router at
+`BASE_PATH`. Also serves `GET /health`, `GET /auth/v1/health`,
+`GET /auth/v1/settings`. Default export = Worker fetch handler.
+Keywords: entrypoint, middleware, CORS, apikey gate, route mounting.
+
+### `src/auth.ts` (~150 lines)
+better-auth factory. Exports: `BASE_PATH` (`/auth/v1`), `SOCIAL_PROVIDERS`
+(`google`, `github`), `SocialProvider`, `enabledProviders(env)`,
+`createDb(env)` (drizzle over D1), `createAuth(env)`, types `Auth`, `Db`.
+**Built per request** — D1 only works in fetch scope; never module-scope this.
+Configures better-auth plugins (JWT/jwks, anonymous, phone), secret, providers.
+Keywords: better-auth config, drizzle client, social provider registry.
+
+### `src/env.d.ts` (~55 lines)
+`Env` interface — every binding and env var, each with a doc comment.
+Bindings: `DB` (D1), `EMAIL?` (send_email). Secrets: `BETTER_AUTH_SECRET`,
+`ANON_KEY`, `SERVICE_ROLE_KEY`, `GOOGLE_CLIENT_ID/SECRET`,
+`GITHUB_CLIENT_ID/SECRET`, `SMS_ACCOUNT_SID/AUTH_TOKEN/FROM`. Vars:
+`GOTRUE_URL`, `JWT_ISS`, `JWT_AUD`, `JWT_EXP`, `ALLOWED_ORIGINS`,
+`MAILER_AUTOCONFIRM`, `DISABLE_SIGNUP`, `ENABLE_ANONYMOUS`, `ENABLE_PHONE`,
+`MAILER_BACKEND`, `MAILER_FROM`, `MAILER_FROM_NAME`, `SITE_URL`,
+`ADDITIONAL_REDIRECT_URLS`, `OTP_EXPIRY_MINUTES`, `SMS_BACKEND`.
+Keywords: environment variables, bindings, configuration.
+
+## GoTrue layer (`src/gotrue/`)
+
+### `src/gotrue/routes.ts` (~1150 lines)
+All `/auth/v1/*` route handlers. Exports the `gotrue` Hono router.
+Route table:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/signup` | email/password, phone, or anonymous signup |
+| POST | `/token` | grant_type=password \| refresh_token \| pkce |
+| GET | `/user` | current user from bearer token |
+| PUT | `/user` | update email/phone/password/metadata |
+| POST | `/otp` | magic link, email OTP, phone SMS OTP |
+| POST | `/recover` | password recovery email |
+| POST | `/resend` | re-send signup/email-change/phone confirmation |
+| POST | `/verify` | token-hash / OTP code verification (returns session) |
+| GET | `/verify` | link-click verification (302 redirect with fragment) |
+| GET | `/authorize` | start social OAuth flow (redirects to provider) |
+| GET | `/callback` | provider redirect back; exchanges auth code |
+| POST | `/logout` | revoke session; honours `scope` global/local/others |
+| POST | `/factors` | enroll TOTP factor (MFA) |
+| POST | `/factors/:factorId/challenge` | create MFA challenge |
+| POST | `/factors/:factorId/verify` | verify TOTP code → aal2 session |
+| DELETE | `/factors/:factorId` | unenroll factor |
+| GET | `/user/identities/authorize` | start identity-link OAuth flow |
+| DELETE | `/user/identities/:identityId` | unlink identity |
+
+Internal helpers: user patch on signup/confirm (`MAILER_AUTOCONFIRM`),
+password update shape shared by `PUT /user` and recovery.
+Keywords: endpoints, handlers, grant types, signup, login, logout, refresh.
+
+### `src/gotrue/session.ts` (~200 lines)
+Session/token issuance. Exports: `GotrueSession` (wire shape:
+`access_token`, `refresh_token`, `expires_in`, `expires_at`, `user`),
+`issueSession`, `rotateSession` (refresh-token rotation with reuse
+detection), `startSession`, `revokeSession`, `revokeUserSessions` (logout
+scopes). Access tokens signed via better-auth jwks; claims include `aal`,
+`session_id`, `amr`.
+Keywords: access token, refresh token rotation, session revocation, JWT claims.
+
+### `src/gotrue/otp.ts` (~270 lines)
+One-time token issue/consume for all channels. Exports: `OTP_TYPES`
+(`signup`, `magiclink`, `recovery`, `email_change`, `sms`, `phone_change`, …),
+`OtpType`, `isOtpType`, `Channel` (`email` | `sms`), `normalizeIdentifier`,
+`findUserByEmail`, `findUserByPhone`, `PHONE_EMAIL_DOMAIN`
+(`phone.flares.local`), `syntheticPhoneEmail`, `createPhoneUser`,
+`createPasswordlessUser`, `issueOtp` (hashes token, stores in
+`one_time_token`, sends via mailer/SMS), `consumeOtp` (single-use, expiry via
+`OTP_EXPIRY_MINUTES`).
+Keywords: magic link, email OTP, SMS OTP, phone signup, token hash,
+synthetic email.
+
+### `src/gotrue/oauth.ts` (~160 lines)
+Social login flow state, persisted in `oauth_flow` table (PKCE-style).
+Exports: `isSocialProvider`, `providerEnabled`, `startFlow`, `loadFlow`,
+`attachAuthCode`, `markConsumed`, `exchangeAuthCode`, `providerAuthorizeUrl`.
+Flow: `/authorize` creates row + redirects to provider → `/callback`
+attaches code → client exchanges via `/token?grant_type=pkce`.
+Keywords: social login, Google, GitHub, PKCE, flow state, auth code exchange.
+
+### `src/gotrue/mfa.ts` (~150 lines)
+TOTP multi-factor. Exports: `GotrueFactor`, `toGotrueFactor`, `listFactors`,
+`enrollTotp` (secret + otpauth URI + QR), `loadFactor`, `createChallenge`,
+`verifyChallenge` (checks TOTP, marks factor verified, upgrades to `aal2`),
+`deleteFactor`. Tables: `mfa_factor`, `mfa_challenge`.
+Keywords: MFA, TOTP, factors, challenge, verify, aal2.
+
+### `src/gotrue/user.ts` (~110 lines)
+DB row → GoTrue JSON mapping. Exports: `GotrueIdentity`, `GotrueUser`,
+`parseJson`, `toGotrueIdentity`, `toGotrueUser` (builds `app_metadata`,
+`user_metadata`, `identities`, confirmation timestamps).
+Keywords: user serialization, identities, app_metadata, user_metadata.
+
+### `src/gotrue/settings.ts` (~70 lines)
+Exports `Settings`, `buildSettings(env)` — payload for `GET /auth/v1/settings`
+(`external` provider flags, `disable_signup`, `mailer_autoconfirm`,
+`phone_autoconfirm`, `sms_provider`).
+Keywords: settings endpoint, feature flags.
+
+### `src/gotrue/errors.ts` (~70 lines)
+GoTrue error contract. Exports: `GotrueErrorBody`, `OauthErrorBody`,
+`GotrueError` (status + code + message), `errors` (catalog:
+invalid_credentials, user_already_exists, over_request_rate_limit, …),
+`errorResponse(c, err)`. supabase-js parses these shapes — do not improvise.
+Keywords: error codes, error responses, AuthApiError.
+
+## Lib (`src/lib/`)
+
+### `src/lib/apikey.ts` (~70 lines)
+`requireApiKey(exempt)` middleware — requires `apikey` header (or query) to
+equal `ANON_KEY` or `SERVICE_ROLE_KEY`; exempt list for public paths
+(jwks, callbacks, health). Keywords: apikey, anon key, service role.
+
+### `src/lib/jwt.ts` (~40 lines)
+`AccessTokenClaims`, `bearerFrom(header)`, `verifyAccessToken(auth, token)` —
+verifies against the jwks via jose. Keywords: bearer token, JWT verification.
+
+### `src/lib/totp.ts` (~135 lines)
+RFC 6238 TOTP from scratch (WebCrypto HMAC-SHA1). Exports: `generateSecret`,
+`base32Encode`, `base32Decode`, `generateTotp`, `verifyTotp` (±1 window),
+`totpUri` (otpauth:// for QR). Keywords: TOTP algorithm, base32, otpauth URI.
+
+### `src/lib/mailer.ts` (~80 lines)
+`MailPayload`, `Mailer`, `createMailer(env)` — `console` backend (logs, e2e
+reads codes from dev log) or `cloudflare` (EMAIL send_email binding),
+`renderOtpEmail`. Keywords: email delivery, mail backend, Email Sending.
+
+### `src/lib/sms.ts` (~70 lines)
+`Sms`, `createSms(env)` — `console` or `twilio` backend, `renderSmsBody`,
+`normalizePhone`, `isValidPhone` (E.164-ish). Keywords: SMS delivery, Twilio,
+phone normalization.
+
+### `src/lib/ratelimit.ts` (~60 lines)
+D1-backed fixed-window rate limiting on `rate_limit` table.
+`RateLimitRule`, `consumeRateLimit`, `enforceRateLimit` (throws
+`over_request_rate_limit`). Keywords: rate limit, throttling, abuse.
+
+## Data
+
+### `src/db/schema.ts` (~280 lines)
+Drizzle schema — single source of truth. Tables:
+
+| Table | Purpose |
+| --- | --- |
+| `user` | users, incl. GoTrue columns (phone, confirmed_at, metadata, aal) |
+| `session` | better-auth sessions |
+| `account` | credential + social accounts = GoTrue identities |
+| `verification` | better-auth internal verification store |
+| `jwks` | asymmetric signing keys (private half encrypted) |
+| `refresh_token` | rotating refresh tokens, reuse detection |
+| `one_time_token` | hashed OTP / magic-link / recovery tokens |
+| `oauth_flow` | social login flow state (PKCE) |
+| `mfa_factor` | TOTP factors |
+| `mfa_challenge` | MFA challenges |
+| `rate_limit` | fixed-window rate limit counters |
+
+Also exports combined `schema` object for drizzle.
+Keywords: database schema, tables, columns, D1, SQLite.
+
+### `migrations/`
+Generated D1 migrations, applied in order: `0000_init`, `0001_otp`,
+`0002_gaps`, `0003_oauth`, `0004_phone`, `0005_mfa`. `meta/` = drizzle-kit
+journal/snapshots. Never edit applied migrations — add new ones via
+`pnpm db:generate`. Keywords: migrations, drizzle-kit.
+
+## Test & tooling
+
+### `test/e2e.mjs` (~830 lines)
+The only test suite — 134 checks driving the server through real
+`supabase-js` (wire compatibility is the point). Reads OTP codes from the
+`wrangler dev` log tail. Sections: signup/login, refresh, magic link, OTP,
+recovery, phone, anonymous, user update, identities, social (settings-level),
+MFA, logout scopes, rate limits. Run: `pnpm dev` + `pnpm test:e2e`.
+Keywords: e2e tests, supabase-js client, wire compatibility.
+
+### `scripts/coverage/` (`config.mjs`, `instrument.mjs`, `run.mjs`)
+Self-contained line-coverage harness: istanbul-instruments TS sources into
+`.cov-build/`, serves them from own `wrangler dev` on port 8901 with isolated
+D1 state (`.wrangler/cov-state`), runs e2e against it, drains counters over
+HTTP into `coverage/`. Exists because workerd exposes no V8 coverage hook.
+Keywords: coverage, istanbul, instrumentation.
+
+## Config files
+
+- `wrangler.jsonc` — Worker config: D1 binding `DB` (`flares-auth`,
+  `database_id` REPLACE_ME placeholder), nodejs_compat, observability, public
+  vars, commented `send_email` binding.
+- `.dev.vars.example` — template for local secrets.
+- `drizzle.config.ts` — drizzle-kit: schema path, `migrations/` out dir.
+- `tsconfig.json`, `pnpm-workspace.yaml` — TS + pnpm setup.

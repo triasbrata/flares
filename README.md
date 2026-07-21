@@ -1,11 +1,18 @@
 # Flares
 
-A GoTrue-compatible auth server that runs on Cloudflare Workers, backed by D1.
+A Supabase replacement built entirely on Cloudflare. One deployed Flares
+service serves exactly one project — the equivalent of a single Supabase
+project, with isolation done at the deployment level (own Worker, own D1
+database, own secrets) rather than multi-tenancy.
 
-The wire format is Supabase's: `@supabase/supabase-js` talks to it unmodified,
-so an existing client only needs its URL pointed here. Internally it is
+The surface implemented so far is auth: a GoTrue-compatible server on
+Cloudflare Workers, backed by D1. The wire format is Supabase's:
+`@supabase/supabase-js` talks to it unmodified, so an existing client only
+needs its URL pointed here. Internally it is
 [better-auth](https://better-auth.com) behind a [Hono](https://hono.dev) router
-that maps GoTrue's `/auth/v1/*` surface onto it.
+that maps GoTrue's `/auth/v1/*` surface onto it. Future surfaces (database
+REST, storage, realtime) follow the same rule: Supabase's wire format on
+Cloudflare primitives.
 
 ## What works
 
