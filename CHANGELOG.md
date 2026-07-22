@@ -11,10 +11,23 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 ## [Unreleased]
 
 ### Added
+- GitHub Actions CI (`.github/workflows/ci.yml`): typecheck, e2e against a
+  backgrounded `wrangler dev`, and coverage with a 78% line floor plus an
+  uploaded HTML report. (2026-07-21)
+- `test/oauth-live.mjs` + `pnpm test:oauth-live` + the
+  `.github/workflows/oauth-live.yml` job: verifies the real Google and GitHub
+  OAuth credentials are accepted by the providers (authorize endpoint for the
+  client id, token endpoint for the secret) without driving a consent screen.
+  Runs on push to `main` and manual dispatch only — never on `pull_request`,
+  which would execute the PR's own copy of the workflow with the credentials
+  in scope — under a gateable `oauth-live` environment. (2026-07-21)
 - `CLAUDE.md`, `PROJECT_MAP.md`, and this changelog; documentation-sync rule
   for all future changes. (2026-07-21)
 
 ### Changed
+- `test/e2e.mjs` reads the expected Google client id from `GOOGLE_CLIENT_ID`
+  instead of hardcoding the placeholder, so the suite also passes against a
+  Worker configured with real credentials. (2026-07-21)
 - Docs (`CLAUDE.md`, `PROJECT_MAP.md`, `README.md`) reframed to the actual
   product vision: Flares is a single-project Supabase replacement fully on
   Cloudflare (one deployed service = one project); auth is the first surface.

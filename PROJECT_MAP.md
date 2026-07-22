@@ -194,7 +194,23 @@ The only test suite — 134 checks driving the server through real
 `wrangler dev` log tail. Sections: signup/login, refresh, magic link, OTP,
 recovery, phone, anonymous, user update, identities, social (settings-level),
 MFA, logout scopes, rate limits. Run: `pnpm dev` + `pnpm test:e2e`.
+The expected Google client id in the social section comes from
+`GOOGLE_CLIENT_ID` when set, else the `test-google-client-id` placeholder.
 Keywords: e2e tests, supabase-js client, wire compatibility.
+
+### `test/oauth-live.mjs`
+Live-credential check for the social providers, run separately from the e2e
+suite (`pnpm test:oauth-live`). Per configured provider: `/settings` advertises
+it, `/authorize` returns a 302 carrying the configured client id, our
+`/auth/v1/callback/<provider>` redirect_uri and a state; the provider accepts
+that authorize request (Google only — GitHub defers client id validation until
+after login); the provider's token endpoint accepts the client id + secret and
+rejects only the deliberately bogus code (`invalid_grant` for Google,
+`bad_verification_code` for GitHub — dead credentials fail with
+`invalid_client` / `Not Found` instead). Never drives a consent screen.
+Env: `FLARES_URL`, `FLARES_ANON_KEY`, `GOOGLE_CLIENT_ID`/`_SECRET`,
+`GITHUB_CLIENT_ID`/`_SECRET`. Keywords: real OAuth credentials, provider
+liveness, CI secrets.
 
 ### `scripts/coverage/` (`config.mjs`, `instrument.mjs`, `run.mjs`)
 Self-contained line-coverage harness: istanbul-instruments TS sources into
@@ -202,6 +218,25 @@ Self-contained line-coverage harness: istanbul-instruments TS sources into
 D1 state (`.wrangler/cov-state`), runs e2e against it, drains counters over
 HTTP into `coverage/`. Exists because workerd exposes no V8 coverage hook.
 Keywords: coverage, istanbul, instrumentation.
+
+### `.github/workflows/`
+- `ci.yml` — push to `main`, every PR, manual. Three jobs: `typecheck`;
+  `e2e` (writes a placeholder `.dev.vars`, migrates local D1, backgrounds
+  `pnpm dev` on :8787 with its log at `/tmp/wd.log` where the suite expects
+  it, runs `pnpm test:e2e`); `coverage` (`pnpm test:coverage`, fails under a
+  78% line floor, uploads `coverage/` as an artifact).
+- `oauth-live.yml` — push to `main` and manual only, deliberately **not**
+  `pull_request`: that trigger runs the workflow file as written in the PR,
+  so a same-repo branch could rewrite the steps to print the credentials.
+  Runs under the `oauth-live` environment (add required reviewers there to
+  gate it) with `permissions: {}`, and skips itself when no credentials are
+  configured. Runs `pnpm test:oauth-live` against a Worker booted with the
+  real credentials. Secrets (repository or `oauth-live` environment):
+  `OAUTH_GOOGLE_CLIENT_ID`/`_SECRET`, `OAUTH_GITHUB_CLIENT_ID`/`_SECRET`
+  (the `OAUTH_` prefix is required — GitHub rejects secret names starting
+  with `GITHUB_`). Both OAuth apps must register
+  `http://localhost:8787/auth/v1/callback/<provider>` as a redirect URI.
+Keywords: CI, GitHub Actions, OAuth secrets.
 
 ## Config files
 

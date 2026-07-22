@@ -9,3 +9,6 @@ dist/
 /.cov-build/
 /coverage/
 /wrangler.cov.jsonc
+
+# Provider credentials handed over out of band. Never commit.
+cred
