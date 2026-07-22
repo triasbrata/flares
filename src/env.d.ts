@@ -33,6 +33,12 @@ export interface Env {
   ADDITIONAL_REDIRECT_URLS?: string;
   /** Minutes a magic link / OTP stays valid. GoTrue default is 60. */
   OTP_EXPIRY_MINUTES?: string;
+  /**
+   * Mirrors GOTRUE_SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION. When
+   * "true", changing the password on a session older than 24h requires a
+   * nonce from GET /reauthenticate.
+   */
+  SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION?: string;
 
   /** "true" to accept phone signups and phone OTP. */
   ENABLE_PHONE?: string;

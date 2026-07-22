@@ -322,6 +322,153 @@ const newPw = await client()
   .auth.signInWithPassword({ email: pwEmail, password: "second-password-here" });
 check("the new password works", !newPw.error, newPw.error?.message);
 
+// --- reauthentication (secure password change) ---------------------------
+// The dev config enables SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION.
+// A session signed in within 24h is exempt from the nonce (GoTrue's rule),
+// which is why the password changes above succeeded without one — a session
+// old enough to hit the nonce requirement cannot be aged from out here. What
+// is checked is the full flow an app would drive: request a nonce, read it
+// from the inbox, present it alongside the new password.
+const reauth = await pwClient.auth.reauthenticate();
+check("reauthenticate sends a nonce", !reauth.error, reauth.error?.message);
+
+await new Promise((r) => setTimeout(r, 400));
+const nonce = latestCodeFor(pwEmail);
+check("a reauthentication code was emailed", Boolean(nonce), `log=${LOG}`);
+
+const reauthBlock = (() => {
+  try {
+    return readFileSync(LOG, "utf8")
+      .split("[mailer:console]")
+      .filter((b) => b.includes(`to=${pwEmail}`))
+      .at(-1) ?? "";
+  } catch {
+    return "";
+  }
+})();
+check("the reauthentication email is labelled as such",
+  reauthBlock.includes("Confirm reauthentication"), reauthBlock.slice(0, 120));
+check("the reauthentication email carries no verify link",
+  !reauthBlock.includes("/verify?"), reauthBlock.slice(0, 200));
+
+if (nonce) {
+  const withNonce = await pwClient.auth.updateUser({
+    password: "third-password-here",
+    nonce,
+  });
+  check("updateUser accepts password + nonce", !withNonce.error, withNonce.error?.message);
+
+  const thirdPw = await client()
+    .auth.signInWithPassword({ email: pwEmail, password: "third-password-here" });
+  check("the nonce-accompanied password change works end to end",
+    !thirdPw.error, thirdPw.error?.message);
+}
+
+const noSessionReauth = await fetch(`${BASE_URL}/auth/v1/reauthenticate`, {
+  headers: { apikey: ANON },
+});
+check("reauthenticate requires a session", noSessionReauth.status === 401,
+  `status=${noSessionReauth.status}`);
+
+// The nonce requirement proper: an access token stays valid for JWT_EXP after
+// its session is revoked, and a revoked session is GoTrue's "has not signed
+// in recently" case — so signing out (while keeping the JWT) forces the
+// nonce path without having to age a session by 24 hours.
+const staleEmail = `stale-${crypto.randomUUID()}@example.com`;
+const staleClient = client();
+const staleSignUp = await staleClient.auth.signUp({
+  email: staleEmail,
+  password: "stale-first-password",
+});
+const staleToken = staleSignUp.data.session.access_token;
+
+await staleClient.auth.setSession({
+  access_token: staleToken,
+  refresh_token: staleSignUp.data.session.refresh_token,
+});
+await staleClient.auth.reauthenticate();
+await new Promise((r) => setTimeout(r, 400));
+const staleNonce = latestCodeFor(staleEmail);
+check("a nonce arrives before the session ends", Boolean(staleNonce), `log=${LOG}`);
+
+await fetch(`${BASE_URL}/auth/v1/logout?scope=global`, {
+  method: "POST",
+  headers: { apikey: ANON, authorization: `Bearer ${staleToken}` },
+});
+
+const needsNonce = await fetch(`${BASE_URL}/auth/v1/user`, {
+  method: "PUT",
+  headers: {
+    apikey: ANON,
+    authorization: `Bearer ${staleToken}`,
+    "content-type": "application/json",
+  },
+  body: JSON.stringify({ password: "stale-second-password" }),
+});
+const needsNonceBody = await needsNonce.json();
+check("a password change without a recent sign-in demands a nonce",
+  needsNonce.status === 400 && needsNonceBody.error_code === "reauthentication_needed",
+  JSON.stringify(needsNonceBody));
+
+const wrongNonce = await fetch(`${BASE_URL}/auth/v1/user`, {
+  method: "PUT",
+  headers: {
+    apikey: ANON,
+    authorization: `Bearer ${staleToken}`,
+    "content-type": "application/json",
+  },
+  body: JSON.stringify({
+    password: "stale-second-password",
+    nonce: staleNonce === "000000" ? "000001" : "000000",
+  }),
+});
+const wrongNonceBody = await wrongNonce.json();
+check("a wrong nonce is rejected",
+  wrongNonce.status === 422 && wrongNonceBody.error_code === "reauthentication_not_valid",
+  JSON.stringify(wrongNonceBody));
+
+if (staleNonce) {
+  const rightNonce = await fetch(`${BASE_URL}/auth/v1/user`, {
+    method: "PUT",
+    headers: {
+      apikey: ANON,
+      authorization: `Bearer ${staleToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ password: "stale-second-password", nonce: staleNonce }),
+  });
+  check("the emailed nonce authorises the change", rightNonce.status === 200,
+    `status=${rightNonce.status} ${JSON.stringify(await rightNonce.json().catch(() => null))}`);
+
+  const staleNewPw = await client()
+    .auth.signInWithPassword({ email: staleEmail, password: "stale-second-password" });
+  check("the nonce-authorised password works", !staleNewPw.error, staleNewPw.error?.message);
+
+  const replayNonce = await fetch(`${BASE_URL}/auth/v1/user`, {
+    method: "PUT",
+    headers: {
+      apikey: ANON,
+      authorization: `Bearer ${staleToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ password: "stale-third-password", nonce: staleNonce }),
+  });
+  check("a spent nonce cannot be reused", replayNonce.status === 422,
+    `status=${replayNonce.status}`);
+}
+
+// A user with neither a real email nor a phone has nowhere to send a nonce.
+const anonReauthClient = client();
+const anonReauth = await anonReauthClient.auth.signInAnonymously();
+const anonReauthRes = await fetch(`${BASE_URL}/auth/v1/reauthenticate`, {
+  headers: {
+    apikey: ANON,
+    authorization: `Bearer ${anonReauth.data.session.access_token}`,
+  },
+});
+check("reauthenticate refuses a user with no email or phone",
+  anonReauthRes.status === 400, `status=${anonReauthRes.status}`);
+
 // --- recovery, end to end ----------------------------------------------
 const recoverEmail = `recover-${crypto.randomUUID()}@example.com`;
 const recoverClient = client();
@@ -470,6 +617,68 @@ const unknownProvider = await fetch(`${BASE_URL}/auth/v1/authorize?provider=face
 check("an unsupported provider is rejected", unknownProvider.status === 400,
   `status=${unknownProvider.status}`);
 
+// --- native sign-in (grant_type=id_token) -------------------------------
+// A real Google ID token cannot be minted from here, so the success path
+// stays a third-party exclusion, like the OAuth code exchange above. What is
+// checked is everything on this side: parameter validation, the rejection of
+// a forged token, and the OAuth error envelope.
+const badIdToken = await supabase.auth.signInWithIdToken({
+  provider: "google",
+  token: "not-a-real-id-token",
+});
+check("a forged ID token is rejected", Boolean(badIdToken.error),
+  JSON.stringify(badIdToken.data));
+
+const rawBadIdToken = await fetch(`${BASE_URL}/auth/v1/token?grant_type=id_token`, {
+  method: "POST",
+  headers: { apikey: ANON, "content-type": "application/json" },
+  body: JSON.stringify({ provider: "google", id_token: "not-a-real-id-token" }),
+});
+check("a forged ID token answers 400", rawBadIdToken.status === 400,
+  `status=${rawBadIdToken.status}`);
+const rawBadIdTokenBody = await rawBadIdToken.json();
+check("id_token failures say Bad ID token in the OAuth envelope",
+  rawBadIdTokenBody.error_description === "Bad ID token",
+  JSON.stringify(rawBadIdTokenBody));
+
+const missingIdToken = await fetch(`${BASE_URL}/auth/v1/token?grant_type=id_token`, {
+  method: "POST",
+  headers: { apikey: ANON, "content-type": "application/json" },
+  body: JSON.stringify({ provider: "google" }),
+});
+const missingIdTokenBody = await missingIdToken.json();
+check("a missing id_token is called out",
+  missingIdToken.status === 400 && missingIdTokenBody.error_description === "id_token required",
+  JSON.stringify(missingIdTokenBody));
+
+const missingProvider = await fetch(`${BASE_URL}/auth/v1/token?grant_type=id_token`, {
+  method: "POST",
+  headers: { apikey: ANON, "content-type": "application/json" },
+  body: JSON.stringify({ id_token: "whatever" }),
+});
+const missingProviderBody = await missingProvider.json();
+check("a missing provider is called out",
+  missingProvider.status === 400 &&
+    missingProviderBody.error_description === "provider or client_id and issuer required",
+  JSON.stringify(missingProviderBody));
+
+// GitHub issues no ID tokens; the grant must refuse it like GoTrue does.
+const githubIdToken = await fetch(`${BASE_URL}/auth/v1/token?grant_type=id_token`, {
+  method: "POST",
+  headers: { apikey: ANON, "content-type": "application/json" },
+  body: JSON.stringify({ provider: "github", id_token: "whatever" }),
+});
+check("a provider without ID tokens is refused", githubIdToken.status === 400,
+  `status=${githubIdToken.status}`);
+
+const unknownIdTokenProvider = await fetch(`${BASE_URL}/auth/v1/token?grant_type=id_token`, {
+  method: "POST",
+  headers: { apikey: ANON, "content-type": "application/json" },
+  body: JSON.stringify({ provider: "facebook", id_token: "whatever" }),
+});
+check("an unconfigured id_token provider is refused", unknownIdTokenProvider.status === 400,
+  `status=${unknownIdTokenProvider.status}`);
+
 // --- redirect_to must not be attacker-controlled -----------------------
 const evil = "https://attacker.test/steal";
 const evilVerify = await fetch(
@@ -550,6 +759,29 @@ const unlinkMissing = await fetch(`${BASE_URL}/auth/v1/user/identities/does-not-
 });
 check("unlinking an unknown identity is a 404", unlinkMissing.status === 404,
   `status=${unlinkMissing.status}`);
+
+const linkUnknownProvider = await fetch(
+  `${BASE_URL}/auth/v1/user/identities/authorize?provider=facebook`,
+  {
+    headers: { apikey: ANON, authorization: `Bearer ${idSignUp.data.session.access_token}` },
+    redirect: "manual",
+  },
+);
+check("linking an unsupported provider is rejected", linkUnknownProvider.status === 400,
+  `status=${linkUnknownProvider.status}`);
+
+const linkGoogle = await fetch(
+  `${BASE_URL}/auth/v1/user/identities/authorize?provider=google`,
+  {
+    headers: { apikey: ANON, authorization: `Bearer ${idSignUp.data.session.access_token}` },
+    redirect: "manual",
+  },
+);
+check("linking redirects to the provider", linkGoogle.status === 302,
+  `status=${linkGoogle.status}`);
+check("the link redirect targets Google",
+  (linkGoogle.headers.get("location") ?? "").startsWith("https://accounts.google.com"),
+  linkGoogle.headers.get("location") ?? "");
 
 // --- sign-out scopes ---------------------------------------------------
 const scopeEmail = `scope-${crypto.randomUUID()}@example.com`;
@@ -694,6 +926,50 @@ if (secondSms) {
   });
   check("phone OTP sign-in returns a session", Boolean(smsSignIn.data?.session),
     smsSignIn.error?.message);
+
+  // Reauthentication for a phone-only account goes out by SMS.
+  const phoneReauth = await fetch(`${BASE_URL}/auth/v1/reauthenticate`, {
+    headers: {
+      apikey: ANON,
+      authorization: `Bearer ${smsSignIn.data.session.access_token}`,
+      ...RUN_HEADERS,
+    },
+  });
+  check("reauthenticate reaches a phone-only user", phoneReauth.status === 200,
+    `status=${phoneReauth.status}`);
+  const phoneReauthBody = await phoneReauth.json();
+  check("phone reauthentication reports a message id",
+    Boolean(phoneReauthBody.message_id), JSON.stringify(phoneReauthBody));
+  await new Promise((r) => setTimeout(r, 400));
+  const phoneNonce = latestSmsFor(phoneNumber);
+  check("a reauthentication code arrives by SMS",
+    Boolean(phoneNonce) && phoneNonce !== secondSms, `${secondSms} -> ${phoneNonce}`);
+
+  // --- phone change ------------------------------------------------------
+  const newNumber = `+1666${String(Math.floor(Math.random() * 10_000_000)).padStart(7, "0")}`;
+  await phoneClient.auth.setSession({
+    access_token: smsSignIn.data.session.access_token,
+    refresh_token: smsSignIn.data.session.refresh_token,
+  });
+  const phoneChange = await phoneClient.auth.updateUser({ phone: newNumber });
+  check("a phone change is accepted", !phoneChange.error, phoneChange.error?.message);
+  check("the number does not switch before confirmation",
+    phoneChange.data?.user?.phone === phoneNumber, phoneChange.data?.user?.phone);
+
+  await new Promise((r) => setTimeout(r, 400));
+  const changeSms = latestSmsFor(newNumber);
+  check("the confirmation goes to the new number", Boolean(changeSms), `log=${LOG}`);
+
+  if (changeSms) {
+    const confirmedChange = await phoneClient.auth.verifyOtp({
+      phone: newNumber,
+      token: changeSms,
+      type: "phone_change",
+    });
+    check("confirming applies the new number",
+      confirmedChange.data?.user?.phone === newNumber,
+      confirmedChange.error?.message ?? confirmedChange.data?.user?.phone);
+  }
 }
 
 const badNumber = await client().auth.signUp({ phone: "12", password: "short-number" });

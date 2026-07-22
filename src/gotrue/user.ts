@@ -48,7 +48,8 @@ export function parseJson(value: unknown): Record<string, unknown> {
 /** Reserved domain for the placeholder address on phone-only accounts. */
 const PHONE_EMAIL_SUFFIX = "@phone.flares.local";
 
-function publicEmail(row: UserRow): string {
+/** The user's real email — "" for anonymous and phone-only (synthetic) accounts. */
+export function publicEmail(row: UserRow): string {
   if (row.isAnonymous) return "";
   const email = row.email ?? "";
   return email.endsWith(PHONE_EMAIL_SUFFIX) ? "" : email;

@@ -6,6 +6,9 @@ SERVICE_ROLE_KEY=
 
 # Social providers. Register the redirect URI as:
 #   ${GOTRUE_URL}/auth/v1/callback/<provider>
+# GOOGLE_CLIENT_ID may be comma-separated: the first id is used for the web
+# OAuth flow, every id is accepted as the ID-token audience for native
+# sign-in (signInWithIdToken).
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 GITHUB_CLIENT_ID=
