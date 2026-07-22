@@ -51,6 +51,17 @@ test("id-token-grant", async (t) => {
       missingProviderBody.error_description === "provider or client_id and issuer required",
     JSON.stringify(missingProviderBody));
 
+  // Apple issues ID tokens; a forged one must be rejected the same way.
+  const appleBadIdToken = await fetch(`${BASE_URL}/auth/v1/token?grant_type=id_token`, {
+    method: "POST",
+    headers: { apikey: ANON, "content-type": "application/json" },
+    body: JSON.stringify({ provider: "apple", id_token: "not-a-real-id-token" }),
+  });
+  const appleBadIdTokenBody: any = await appleBadIdToken.json();
+  await check(t, "a forged Apple ID token answers 400 with Bad ID token",
+    appleBadIdToken.status === 400 && appleBadIdTokenBody.error_description === "Bad ID token",
+    JSON.stringify(appleBadIdTokenBody));
+
   // GitHub issues no ID tokens; the grant must refuse it like GoTrue does.
   const githubIdToken = await fetch(`${BASE_URL}/auth/v1/token?grant_type=id_token`, {
     method: "POST",

@@ -13,3 +13,10 @@ GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 GITHUB_CLIENT_ID=
 GITHUB_CLIENT_SECRET=
+# APPLE_CLIENT_ID may be comma-separated: the first id is the Services ID
+# used for the web flow, every id (app bundle ids included) is accepted as
+# the ID-token audience for native Sign in with Apple.
+# APPLE_CLIENT_SECRET is the pre-generated ES256 client-secret JWT (signed
+# with your .p8 key, max 6 months validity), not the raw key.
+APPLE_CLIENT_ID=
+APPLE_CLIENT_SECRET=
