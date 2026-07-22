@@ -43,6 +43,18 @@ Every code change must add an entry under `[Unreleased]` in the same commit
   for all future changes. (2026-07-21)
 
 ### Changed
+- The e2e suite is split, converted to TypeScript and moved onto the
+  built-in `node:test` runner: `test/e2e.mjs` (one ~1110-line file) became
+  `test/e2e/helpers.ts` (shared harness; `check()` maps each check to a
+  node:test subtest) and 17 per-feature `test/e2e/auth/*.test.ts` suites —
+  run natively by Node ≥ 23, no build step, no test-framework dependency.
+  `pnpm test:e2e` = `node --test --test-concurrency=1` over the suite glob;
+  a single suite runs with `node --test test/e2e/auth/<name>.test.ts`.
+  `test/oauth-live.mjs` moved to `test/e2e/auth/oauth-live.ts` (standalone,
+  outside the glob). Suites are independent (each creates its own users);
+  two formerly-separate recovery users were merged, so the count is 164
+  checks (coverage unchanged). `pnpm typecheck` now also checks the tests
+  via `test/tsconfig.json` (`@types/node` added). (2026-07-22)
 - `test/e2e.mjs` reads the expected Google client id from `GOOGLE_CLIENT_ID`
   instead of hardcoding the placeholder, so the suite also passes against a
   Worker configured with real credentials. (2026-07-21)

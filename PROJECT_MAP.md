@@ -203,20 +203,39 @@ journal/snapshots. Never edit applied migrations — add new ones via
 
 ## Test & tooling
 
-### `test/e2e.mjs` (~1110 lines)
-The only test suite — 165 checks driving the server through real
+### `test/e2e/` (TypeScript on `node:test`, run natively by Node ≥ 23)
+The only test suite — 164 checks driving the server through real
 `supabase-js` (wire compatibility is the point). Reads OTP codes from the
-`wrangler dev` log tail. Sections: signup/login, refresh, magic link, OTP,
-recovery, reauthentication (secure password change, incl. the revoked-session
-nonce path), phone (incl. phone change + SMS reauthentication), anonymous,
-user update, identities (incl. link redirect), social (settings-level),
-native sign-in (`grant_type=id_token` error surface), MFA, logout scopes,
-rate limits. Run: `pnpm dev` + `pnpm test:e2e`.
-The expected Google client id in the social section comes from
-`GOOGLE_CLIENT_ID` when set, else the `test-google-client-id` placeholder.
+`wrangler dev` log tail. Run: `pnpm dev` + `pnpm test:e2e` (which is
+`node --test --test-concurrency=1 "test/e2e/auth/*.test.ts"`; one suite:
+`node --test test/e2e/auth/<name>.test.ts`). Concurrency is pinned to 1 —
+suite files run as separate processes and would otherwise hit local D1
+concurrently.
+
+- `helpers.ts` — shared harness: `client()` (supabase-js with a synthetic
+  `cf-connecting-ip` per process, for rate-limit isolation),
+  `check(t, name, ok, detail?)` (one check = one node:test subtest; a
+  failure marks the suite failed but the flow continues), dev-log inbox
+  readers (`latestCodeFor`, `latestSmsFor`, `latestMailBlockFor`), JWT
+  decoders (`claimsOf`, `headerOf`), independent `totpNow`, `BASE_URL`,
+  `ANON`, `LOG`, `RUN_HEADERS`, `FLOOD_HEADERS`.
+- `auth/*.test.ts` — one suite per feature area (one top-level `test()`
+  driving a realistic flow), each creating its own users:
+  `signup-password` (signup, password grant, token shape, JWKS, getUser),
+  `refresh-rotation`, `anonymous`, `email-otp` (magic link + GET /verify),
+  `password-recovery`, `password-change` (incl. reauthentication and the
+  revoked-session nonce path), `email-change`, `apikey`, `rate-limit`,
+  `oauth` (authorize redirect; expected Google client id from
+  `GOOGLE_CLIENT_ID` when set, else the `test-google-client-id`
+  placeholder), `id-token-grant` (`grant_type=id_token` error surface),
+  `redirects` (redirect_to allowlist), `pkce`, `identities`,
+  `signout-scopes`, `phone` (incl. phone change + SMS reauthentication),
+  `mfa-totp`.
+
 Keywords: e2e tests, supabase-js client, wire compatibility.
 
-### `test/oauth-live.mjs`
+### `test/e2e/auth/oauth-live.ts` (standalone script)
+Deliberately not named `*.test.ts`, so the `node --test` glob skips it.
 Live-credential check for the social providers, run separately from the e2e
 suite (`pnpm test:oauth-live`). Per configured provider: `/settings` advertises
 it, `/authorize` returns a 302 carrying the configured client id, our
@@ -263,4 +282,6 @@ Keywords: CI, GitHub Actions, OAuth secrets.
   vars, commented `send_email` binding.
 - `.dev.vars.example` — template for local secrets.
 - `drizzle.config.ts` — drizzle-kit: schema path, `migrations/` out dir.
-- `tsconfig.json`, `pnpm-workspace.yaml` — TS + pnpm setup.
+- `tsconfig.json`, `pnpm-workspace.yaml` — TS + pnpm setup. `tsconfig.json`
+  covers `src/` (workers-types); `test/tsconfig.json` covers the e2e suite
+  with `@types/node` — `pnpm typecheck` runs both.

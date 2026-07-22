@@ -56,7 +56,9 @@ pnpm test:e2e        # against a running `wrangler dev`
 pnpm test:coverage   # same suite, with line coverage
 ```
 
-`test/e2e.mjs` drives the server through the real `supabase-js` client and never
+`test/e2e/` (TypeScript on the built-in `node:test` runner, run natively by
+Node — one suite per feature area under `auth/`) drives the server through
+the real `supabase-js` client and never
 reaches into server internals — the point is wire compatibility, so anything the
 suite cannot do through the client is something a Supabase app could not do
 either. It reads emailed and texted codes back out of the dev log, the same path
