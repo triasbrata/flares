@@ -10,7 +10,7 @@ import { schema } from "./db/schema";
 
 export const BASE_PATH = "/auth/v1";
 
-export const SOCIAL_PROVIDERS = ["google", "github"] as const;
+export const SOCIAL_PROVIDERS = ["apple", "google", "github"] as const;
 export type SocialProvider = (typeof SOCIAL_PROVIDERS)[number];
 
 /** A provider counts as configured only when both credentials are present. */
@@ -30,6 +30,19 @@ export function enabledProviders(env: Env) {
     providers.github = {
       clientId: env.GITHUB_CLIENT_ID,
       clientSecret: env.GITHUB_CLIENT_SECRET,
+    };
+  }
+  if (env.APPLE_CLIENT_ID && env.APPLE_CLIENT_SECRET) {
+    // Like Google: comma-separated ids. The first (the Services ID) drives
+    // the web flow; native apps sign in with an ID token whose `aud` is
+    // their bundle id, so every id is accepted as audience.
+    const ids = env.APPLE_CLIENT_ID.split(",").map((s) => s.trim()).filter(Boolean);
+    providers.apple = {
+      clientId: ids.length === 1 ? ids[0]! : ids,
+      // The pre-generated ES256 client-secret JWT (signed with the .p8 key),
+      // same as GOTRUE_EXTERNAL_APPLE_SECRET. Apple caps its validity at 6
+      // months; rotate it before it expires.
+      clientSecret: env.APPLE_CLIENT_SECRET,
     };
   }
   return providers;
@@ -68,7 +81,7 @@ export function createAuth(env: Env) {
         enabled: true,
         // Matches GoTrue: providers that assert a verified email fold into the
         // existing account for that address instead of creating a duplicate.
-        trustedProviders: ["google", "github"],
+        trustedProviders: ["apple", "google", "github"],
       },
     },
 

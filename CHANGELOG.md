@@ -11,6 +11,15 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 ## [Unreleased]
 
 ### Added
+- Sign in with Apple: `apple` joins `SOCIAL_PROVIDERS` — web OAuth flow
+  (`signInWithOAuth({provider: "apple"})`, Apple's `form_post` callback is
+  handled by better-auth's `/auth/v1/callback/apple`) and native sign-in
+  (`signInWithIdToken({provider: "apple"})`). Configured via
+  `APPLE_CLIENT_ID` (comma-separated: Services ID first, app bundle ids
+  accepted as ID-token `aud`) and `APPLE_CLIENT_SECRET` (the pre-generated
+  ES256 client-secret JWT, as in `GOTRUE_EXTERNAL_APPLE_SECRET`).
+  `/settings` advertises `external.apple` when configured. e2e: authorize
+  redirect + forged-ID-token checks. (2026-07-22)
 - `POST /token?grant_type=id_token` — native sign-in
   (`signInWithIdToken()`): verifies a Google ID token (issuer, audience,
   signature against Google's JWKS, nonce) and returns a session.

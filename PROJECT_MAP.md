@@ -22,11 +22,13 @@ per-request `createAuth`/`createDb` injection into context vars, API-key gate
 `GET /auth/v1/settings`. Default export = Worker fetch handler.
 Keywords: entrypoint, middleware, CORS, apikey gate, route mounting.
 
-### `src/auth.ts` (~155 lines)
+### `src/auth.ts` (~175 lines)
 better-auth factory. Exports: `BASE_PATH` (`/auth/v1`), `SOCIAL_PROVIDERS`
-(`google`, `github`), `SocialProvider`, `enabledProviders(env)`
-(`GOOGLE_CLIENT_ID` may be comma-separated: first id drives the web OAuth
-flow, all are acceptable `aud`s for native ID-token sign-in),
+(`apple`, `google`, `github`), `SocialProvider`, `enabledProviders(env)`
+(`GOOGLE_CLIENT_ID` / `APPLE_CLIENT_ID` may be comma-separated: first id
+drives the web OAuth flow, all are acceptable `aud`s for native ID-token
+sign-in; `APPLE_CLIENT_SECRET` is the pre-generated ES256 client-secret JWT,
+as in GoTrue),
 `createDb(env)` (drizzle over D1), `createAuth(env)`, types `Auth`, `Db`.
 **Built per request** — D1 only works in fetch scope; never module-scope this.
 Configures better-auth plugins (JWT/jwks, anonymous, phone), secret, providers.
@@ -36,7 +38,8 @@ Keywords: better-auth config, drizzle client, social provider registry.
 `Env` interface — every binding and env var, each with a doc comment.
 Bindings: `DB` (D1), `EMAIL?` (send_email). Secrets: `BETTER_AUTH_SECRET`,
 `ANON_KEY`, `SERVICE_ROLE_KEY`, `GOOGLE_CLIENT_ID/SECRET`,
-`GITHUB_CLIENT_ID/SECRET`, `SMS_ACCOUNT_SID/AUTH_TOKEN/FROM`. Vars:
+`GITHUB_CLIENT_ID/SECRET`, `APPLE_CLIENT_ID/SECRET`,
+`SMS_ACCOUNT_SID/AUTH_TOKEN/FROM`. Vars:
 `GOTRUE_URL`, `JWT_ISS`, `JWT_AUD`, `JWT_EXP`, `ALLOWED_ORIGINS`,
 `MAILER_AUTOCONFIRM`, `DISABLE_SIGNUP`, `ENABLE_ANONYMOUS`, `ENABLE_PHONE`,
 `MAILER_BACKEND`, `MAILER_FROM`, `MAILER_FROM_NAME`, `SITE_URL`,
@@ -77,7 +80,7 @@ password update shape shared by `PUT /user` and recovery,
 `requireReauthentication` (nonce check for secure password change — sessions
 younger than 24h are exempt, GoTrue's rule). `grant_type=id_token` verifies a
 native SDK's ID token through better-auth (`signInSocial({idToken})`) —
-Google works, GitHub has no ID tokens and is refused.
+Google and Apple work, GitHub has no ID tokens and is refused.
 Keywords: endpoints, handlers, grant types, signup, login, logout, refresh,
 id_token, native sign-in, reauthentication, nonce.
 
@@ -111,7 +114,11 @@ Exports: `isSocialProvider`, `providerEnabled`, `startFlow`, `loadFlow`,
 `attachAuthCode`, `markConsumed`, `exchangeAuthCode`, `providerAuthorizeUrl`.
 Flow: `/authorize` creates row + redirects to provider → `/callback`
 attaches code → client exchanges via `/token?grant_type=pkce`.
-Keywords: social login, Google, GitHub, PKCE, flow state, auth code exchange.
+Apple's provider callback arrives as a cross-site POST (`form_post`);
+better-auth's own `/callback/apple` route handles it before redirecting into
+GoTrue's `/callback`.
+Keywords: social login, Apple, Google, GitHub, PKCE, flow state, auth code
+exchange.
 
 ### `src/gotrue/mfa.ts` (~150 lines)
 TOTP multi-factor. Exports: `GotrueFactor`, `toGotrueFactor`, `listFactors`,
@@ -225,9 +232,12 @@ concurrently.
   `refresh-rotation`, `anonymous`, `email-otp` (magic link + GET /verify),
   `password-recovery`, `password-change` (incl. reauthentication and the
   revoked-session nonce path), `email-change`, `apikey`, `rate-limit`,
-  `oauth` (authorize redirect; expected Google client id from
-  `GOOGLE_CLIENT_ID` when set, else the `test-google-client-id`
-  placeholder), `id-token-grant` (`grant_type=id_token` error surface),
+  `oauth` (authorize redirect for Google and Apple — Apple asserts
+  `form_post` response mode; expected client ids from `GOOGLE_CLIENT_ID` /
+  `APPLE_CLIENT_ID` when set, else the `test-google-client-id` /
+  `test-apple-client-id` placeholders),
+  `id-token-grant` (`grant_type=id_token` error surface, incl. a forged
+  Apple token),
   `redirects` (redirect_to allowlist), `pkce`, `identities`,
   `signout-scopes`, `phone` (incl. phone change + SMS reauthentication),
   `mfa-totp`.
