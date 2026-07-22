@@ -133,7 +133,8 @@ try {
     } catch {}
   }, 150);
 
-  const e2eExit = await run("node", ["test/e2e.mjs"], {
+  // node expands the glob itself — no shell involved in this spawn.
+  const e2eExit = await run("node", ["--test", "--test-concurrency=1", "test/e2e/auth/*.test.ts"], {
     env: { ...process.env, FLARES_URL: BASE_URL, FLARES_LOG: DEV_LOG },
   });
   clearInterval(mirror);

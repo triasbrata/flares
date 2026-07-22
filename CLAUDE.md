@@ -74,7 +74,9 @@ src/gotrue/        GoTrue-shaped handlers and request/response mapping
 src/lib/           JWT verify, TOTP, rate limiting, mail + SMS backends, apikey gate
 src/db/schema.ts   drizzle schema — single source of truth for tables
 migrations/        generated D1 migrations (never edit applied ones)
-test/e2e.mjs       the only test suite — drives the server through supabase-js
+test/e2e/          the only test suite (TS on node:test, run natively by
+                   Node) — helpers.ts + one suite per feature area in auth/
+
 scripts/coverage/  istanbul source-instrumentation harness (workerd has no V8 hook)
 ```
 
@@ -105,13 +107,19 @@ Details per file (exports, routes, tables, env vars): see `PROJECT_MAP.md`.
 
 ## Testing rules
 
-- `test/e2e.mjs` never reaches into server internals — everything goes through
-  the real `supabase-js` client. If a behavior can't be tested through the
-  client, a Supabase app couldn't use it either. Keep it that way.
+- The e2e suite (`test/e2e/`) never reaches into server internals —
+  everything goes through the real `supabase-js` client. If a behavior can't
+  be tested through the client, a Supabase app couldn't use it either. Keep
+  it that way.
 - OTP codes are read back out of the dev log (console mail/SMS backends), the
   same path an inbox would take. Don't add test-only endpoints to leak codes.
-- New features need e2e checks in `test/e2e.mjs`. Run `pnpm dev` in one
-  terminal, `pnpm test:e2e` in another. `pnpm typecheck` must pass.
+- New features need e2e checks in a suite under `test/e2e/auth/` (new
+  feature area → new `<name>.test.ts` — the `node --test` glob picks it up,
+  no registration; shared plumbing goes in `test/e2e/helpers.ts`). Suites
+  must stay independent: create your own users, never depend on another
+  suite's state. Run `pnpm dev` in one terminal, `pnpm test:e2e` in another
+  (`node --test test/e2e/auth/<name>.test.ts` runs one suite).
+  `pnpm typecheck` must pass — it also type-checks the tests.
 - Coverage baseline: ~80% lines. Uncovered remainder is third-party paths
   (OAuth exchange, real mail/SMS delivery) — don't chase it with mocks.
 

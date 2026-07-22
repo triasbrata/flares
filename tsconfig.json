@@ -16,5 +16,5 @@
     "jsx": "react-jsx",
     "jsxImportSource": "hono/jsx"
   },
-  "include": ["src/**/*.ts", "drizzle.config.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "drizzle.config.ts"]
 }

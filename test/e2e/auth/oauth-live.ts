@@ -1,5 +1,6 @@
 /**
- * Live-credential check for the social providers.
+ * Live-credential check for the social providers. Standalone: not part of
+ * `test/e2e/run.ts` because it needs real provider credentials.
  *
  * The consent screen cannot be driven from CI, so the round trip stops short
  * of it. What this proves is that the credentials this Worker is configured
@@ -17,7 +18,7 @@
  *
  * Nothing here reaches into the server's internals; it is all the public wire.
  *
- * Usage: node test/oauth-live.mjs
+ * Usage: node test/e2e/auth/oauth-live.ts
  *   FLARES_URL, FLARES_ANON_KEY  — the running Worker
  *   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET  — checked when both are set
  *   GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET  — checked when both are set
@@ -25,21 +26,37 @@
  * The provider's registered redirect URI must be
  * `${FLARES_URL}/auth/v1/callback/<provider>`, matching what better-auth sends.
  */
+export {};
+
 const BASE_URL = process.env.FLARES_URL ?? "http://localhost:8787";
 const ANON = process.env.FLARES_ANON_KEY ?? "local-anon-key";
 
 let failures = 0;
-function check(name, ok, detail) {
-  if (!ok) failures++;
-  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail && !ok ? `\n      ${detail}` : ""}`);
+function check(name: string, ok: unknown, detail?: string): void {
+  const pass = Boolean(ok);
+  if (!pass) failures++;
+  console.log(`${pass ? "PASS" : "FAIL"}  ${name}${detail && !pass ? `\n      ${detail}` : ""}`);
 }
 
 /** Truncated so a provider's HTML error page cannot flood the CI log. */
-function excerpt(text) {
+function excerpt(text: string): string {
   return text.replace(/\s+/g, " ").slice(0, 300);
 }
 
-const PROVIDERS = [
+interface Provider {
+  name: string;
+  host: string;
+  clientId: string | undefined;
+  clientSecret: string | undefined;
+  /** Whether the provider rejected the authorize request; null when not checkable anonymously. */
+  authorizeRejected: ((res: Response, body: string) => boolean) | null;
+  tokenUrl: string;
+  tokenBody: (id: string, secret: string) => URLSearchParams;
+  /** The token-endpoint error reached only when the client id and secret were both accepted. */
+  liveTokenError: string;
+}
+
+const PROVIDERS: Provider[] = [
   {
     name: "google",
     host: "accounts.google.com",
@@ -61,7 +78,6 @@ const PROVIDERS = [
       client_secret: secret,
       redirect_uri: `${BASE_URL}/auth/v1/callback/google`,
     }),
-    /** Reached only when the client id and secret were both accepted. */
     liveTokenError: "invalid_grant",
   },
   {
@@ -94,7 +110,7 @@ if (configured.length === 0) {
 }
 
 const settingsRes = await fetch(`${BASE_URL}/auth/v1/settings`, { headers: { apikey: ANON } });
-const settings = await settingsRes.json();
+const settings: any = await settingsRes.json();
 
 for (const provider of configured) {
   console.log(`\n--- ${provider.name} ---`);
@@ -147,9 +163,9 @@ for (const provider of configured) {
       "content-type": "application/x-www-form-urlencoded",
       accept: "application/json",
     },
-    body: provider.tokenBody(provider.clientId, provider.clientSecret),
+    body: provider.tokenBody(provider.clientId!, provider.clientSecret!),
   });
-  const tokenBody = await tokenRes.json().catch(() => ({}));
+  const tokenBody: any = await tokenRes.json().catch(() => ({}));
   check(`${provider.name} accepts the client secret (rejects only the bogus code)`,
     tokenBody.error === provider.liveTokenError,
     `error=${tokenBody.error ?? "-"} description=${tokenBody.error_description ?? "-"}`);
