@@ -36,9 +36,16 @@ Every change to this repository MUST also update:
 2. **`CHANGELOG.md`** — add an entry under `[Unreleased]` in the matching
    category (`Added` / `Changed` / `Fixed` / `Removed` / `Security`), one line
    per user-visible or developer-visible change.
+3. **The GitHub wiki** — if the change adds, removes, or renames an env var
+   or secret (anything on `Env` in `src/env.d.ts`, `wrangler.jsonc` `vars`,
+   or `.dev.vars.example`), update the
+   [Environment Variables page](https://github.com/triasbrata/flares/wiki/Environment-Variables)
+   with the var's purpose and a usage example. The wiki is a git repo:
+   `git clone git@github.com:triasbrata/flares.wiki.git`, edit
+   `Environment-Variables.md`, commit, push.
 
-A change is not done until both files reflect it. Include both files in the
-same commit as the code change.
+A change is not done until these files reflect it. Include `PROJECT_MAP.md`
+and `CHANGELOG.md` in the same commit as the code change.
 
 ## Commands
 

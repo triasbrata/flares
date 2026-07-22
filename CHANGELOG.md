@@ -11,6 +11,8 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 ## [Unreleased]
 
 ### Added
+- CLAUDE.md documentation rule #3: env var / secret changes must also update
+  the GitHub wiki's Environment Variables page. (2026-07-22)
 - GitHub Actions CI (`.github/workflows/ci.yml`): typecheck, e2e against a
   backgrounded `wrangler dev`, and coverage with a 78% line floor plus an
   uploaded HTML report. (2026-07-21)
