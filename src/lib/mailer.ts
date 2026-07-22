@@ -68,13 +68,27 @@ export function renderOtpEmail(args: {
       ? "Reset your password"
       : args.type === "signup"
         ? "Confirm your email"
-        : "Your sign-in link";
+        : args.type === "reauthentication"
+          ? "Confirm reauthentication"
+          : "Your sign-in link";
 
-  const action = args.type === "recovery" ? "reset your password" : "sign in";
+  const action =
+    args.type === "recovery"
+      ? "reset your password"
+      : args.type === "reauthentication"
+        ? "confirm reauthentication"
+        : "sign in";
 
-  const text = `Use this code to ${action}: ${args.code}\n\nOr open this link:\n${args.link}\n\nThis code expires shortly. If you did not request it, ignore this email.`;
+  // A reauthentication nonce is only redeemable through PUT /user, so the
+  // /verify link would dead-end; GoTrue's template sends the code alone.
+  const linkText =
+    args.type === "reauthentication" ? "" : `\n\nOr open this link:\n${args.link}`;
+  const linkHtml =
+    args.type === "reauthentication" ? "" : `<p>Or <a href="${args.link}">click here</a>.</p>`;
 
-  const html = `<p>Use this code to ${action}:</p><p style="font-size:24px;font-weight:600;letter-spacing:4px">${args.code}</p><p>Or <a href="${args.link}">click here</a>.</p><p>This code expires shortly. If you did not request it, ignore this email.</p>`;
+  const text = `Use this code to ${action}: ${args.code}${linkText}\n\nThis code expires shortly. If you did not request it, ignore this email.`;
+
+  const html = `<p>Use this code to ${action}:</p><p style="font-size:24px;font-weight:600;letter-spacing:4px">${args.code}</p>${linkHtml}<p>This code expires shortly. If you did not request it, ignore this email.</p>`;
 
   return { subject, html, text };
 }

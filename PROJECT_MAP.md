@@ -22,15 +22,17 @@ per-request `createAuth`/`createDb` injection into context vars, API-key gate
 `GET /auth/v1/settings`. Default export = Worker fetch handler.
 Keywords: entrypoint, middleware, CORS, apikey gate, route mounting.
 
-### `src/auth.ts` (~150 lines)
+### `src/auth.ts` (~155 lines)
 better-auth factory. Exports: `BASE_PATH` (`/auth/v1`), `SOCIAL_PROVIDERS`
-(`google`, `github`), `SocialProvider`, `enabledProviders(env)`,
+(`google`, `github`), `SocialProvider`, `enabledProviders(env)`
+(`GOOGLE_CLIENT_ID` may be comma-separated: first id drives the web OAuth
+flow, all are acceptable `aud`s for native ID-token sign-in),
 `createDb(env)` (drizzle over D1), `createAuth(env)`, types `Auth`, `Db`.
 **Built per request** — D1 only works in fetch scope; never module-scope this.
 Configures better-auth plugins (JWT/jwks, anonymous, phone), secret, providers.
 Keywords: better-auth config, drizzle client, social provider registry.
 
-### `src/env.d.ts` (~55 lines)
+### `src/env.d.ts` (~60 lines)
 `Env` interface — every binding and env var, each with a doc comment.
 Bindings: `DB` (D1), `EMAIL?` (send_email). Secrets: `BETTER_AUTH_SECRET`,
 `ANON_KEY`, `SERVICE_ROLE_KEY`, `GOOGLE_CLIENT_ID/SECRET`,
@@ -38,21 +40,23 @@ Bindings: `DB` (D1), `EMAIL?` (send_email). Secrets: `BETTER_AUTH_SECRET`,
 `GOTRUE_URL`, `JWT_ISS`, `JWT_AUD`, `JWT_EXP`, `ALLOWED_ORIGINS`,
 `MAILER_AUTOCONFIRM`, `DISABLE_SIGNUP`, `ENABLE_ANONYMOUS`, `ENABLE_PHONE`,
 `MAILER_BACKEND`, `MAILER_FROM`, `MAILER_FROM_NAME`, `SITE_URL`,
-`ADDITIONAL_REDIRECT_URLS`, `OTP_EXPIRY_MINUTES`, `SMS_BACKEND`.
+`ADDITIONAL_REDIRECT_URLS`, `OTP_EXPIRY_MINUTES`, `SMS_BACKEND`,
+`SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION` (secure password change).
 Keywords: environment variables, bindings, configuration.
 
 ## GoTrue layer (`src/gotrue/`)
 
-### `src/gotrue/routes.ts` (~1150 lines)
+### `src/gotrue/routes.ts` (~1310 lines)
 All `/auth/v1/*` route handlers. Exports the `gotrue` Hono router.
 Route table:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | POST | `/signup` | email/password, phone, or anonymous signup |
-| POST | `/token` | grant_type=password \| refresh_token \| pkce |
+| POST | `/token` | grant_type=password \| refresh_token \| pkce \| id_token |
 | GET | `/user` | current user from bearer token |
-| PUT | `/user` | update email/phone/password/metadata |
+| PUT | `/user` | update email/phone/password/metadata (+`nonce` for secure password change) |
+| GET | `/reauthenticate` | send a password-change nonce to email/phone |
 | POST | `/otp` | magic link, email OTP, phone SMS OTP |
 | POST | `/recover` | password recovery email |
 | POST | `/resend` | re-send signup/email-change/phone confirmation |
@@ -69,8 +73,13 @@ Route table:
 | DELETE | `/user/identities/:identityId` | unlink identity |
 
 Internal helpers: user patch on signup/confirm (`MAILER_AUTOCONFIRM`),
-password update shape shared by `PUT /user` and recovery.
-Keywords: endpoints, handlers, grant types, signup, login, logout, refresh.
+password update shape shared by `PUT /user` and recovery,
+`requireReauthentication` (nonce check for secure password change — sessions
+younger than 24h are exempt, GoTrue's rule). `grant_type=id_token` verifies a
+native SDK's ID token through better-auth (`signInSocial({idToken})`) —
+Google works, GitHub has no ID tokens and is refused.
+Keywords: endpoints, handlers, grant types, signup, login, logout, refresh,
+id_token, native sign-in, reauthentication, nonce.
 
 ### `src/gotrue/session.ts` (~200 lines)
 Session/token issuance. Exports: `GotrueSession` (wire shape:
@@ -81,10 +90,13 @@ scopes). Access tokens signed via better-auth jwks; claims include `aal`,
 `session_id`, `amr`.
 Keywords: access token, refresh token rotation, session revocation, JWT claims.
 
-### `src/gotrue/otp.ts` (~270 lines)
+### `src/gotrue/otp.ts` (~275 lines)
 One-time token issue/consume for all channels. Exports: `OTP_TYPES`
 (`signup`, `magiclink`, `recovery`, `email_change`, `sms`, `phone_change`, …),
-`OtpType`, `isOtpType`, `Channel` (`email` | `sms`), `normalizeIdentifier`,
+`OtpType` (also covers `reauthentication`, which is deliberately outside
+`OTP_TYPES` so `/verify` and `/resend` refuse it — the nonce is only
+redeemable through `PUT /user`), `isOtpType`, `Channel` (`email` | `sms`),
+`normalizeIdentifier`,
 `findUserByEmail`, `findUserByPhone`, `PHONE_EMAIL_DOMAIN`
 (`phone.flares.local`), `syntheticPhoneEmail`, `createPhoneUser`,
 `createPasswordlessUser`, `issueOtp` (hashes token, stores in
@@ -123,7 +135,9 @@ Keywords: settings endpoint, feature flags.
 ### `src/gotrue/errors.ts` (~70 lines)
 GoTrue error contract. Exports: `GotrueErrorBody`, `OauthErrorBody`,
 `GotrueError` (status + code + message), `errors` (catalog:
-invalid_credentials, user_already_exists, over_request_rate_limit, …),
+invalid_credentials, user_already_exists, over_request_rate_limit, …;
+OAuth-envelope variants `invalidGrant`, `unsupportedGrantType`,
+`invalidRequest` — the last emits GoTrue's literal `"invalid request"`),
 `errorResponse(c, err)`. supabase-js parses these shapes — do not improvise.
 Keywords: error codes, error responses, AuthApiError.
 
@@ -143,10 +157,11 @@ RFC 6238 TOTP from scratch (WebCrypto HMAC-SHA1). Exports: `generateSecret`,
 `base32Encode`, `base32Decode`, `generateTotp`, `verifyTotp` (±1 window),
 `totpUri` (otpauth:// for QR). Keywords: TOTP algorithm, base32, otpauth URI.
 
-### `src/lib/mailer.ts` (~80 lines)
+### `src/lib/mailer.ts` (~95 lines)
 `MailPayload`, `Mailer`, `createMailer(env)` — `console` backend (logs, e2e
 reads codes from dev log) or `cloudflare` (EMAIL send_email binding),
-`renderOtpEmail`. Keywords: email delivery, mail backend, Email Sending.
+`renderOtpEmail` (reauthentication mail is code-only — its nonce has no
+verify link). Keywords: email delivery, mail backend, Email Sending.
 
 ### `src/lib/sms.ts` (~70 lines)
 `Sms`, `createSms(env)` — `console` or `twilio` backend, `renderSmsBody`,
@@ -188,12 +203,15 @@ journal/snapshots. Never edit applied migrations — add new ones via
 
 ## Test & tooling
 
-### `test/e2e.mjs` (~830 lines)
-The only test suite — 134 checks driving the server through real
+### `test/e2e.mjs` (~1110 lines)
+The only test suite — 165 checks driving the server through real
 `supabase-js` (wire compatibility is the point). Reads OTP codes from the
 `wrangler dev` log tail. Sections: signup/login, refresh, magic link, OTP,
-recovery, phone, anonymous, user update, identities, social (settings-level),
-MFA, logout scopes, rate limits. Run: `pnpm dev` + `pnpm test:e2e`.
+recovery, reauthentication (secure password change, incl. the revoked-session
+nonce path), phone (incl. phone change + SMS reauthentication), anonymous,
+user update, identities (incl. link redirect), social (settings-level),
+native sign-in (`grant_type=id_token` error surface), MFA, logout scopes,
+rate limits. Run: `pnpm dev` + `pnpm test:e2e`.
 The expected Google client id in the social section comes from
 `GOOGLE_CLIENT_ID` when set, else the `test-google-client-id` placeholder.
 Keywords: e2e tests, supabase-js client, wire compatibility.

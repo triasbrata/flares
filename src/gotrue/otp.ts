@@ -20,7 +20,12 @@ export const OTP_TYPES = [
   "invite",
 ] as const;
 
-export type OtpType = (typeof OTP_TYPES)[number];
+/**
+ * `reauthentication` is issued and consumed like any other one-time token but
+ * is deliberately NOT in OTP_TYPES: GoTrue never accepts it at /verify or
+ * /resend — the nonce is only redeemable through `PUT /user`.
+ */
+export type OtpType = (typeof OTP_TYPES)[number] | "reauthentication";
 
 export function isOtpType(value: string | undefined): value is OtpType {
   return typeof value === "string" && (OTP_TYPES as readonly string[]).includes(value);

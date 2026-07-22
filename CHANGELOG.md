@@ -11,6 +11,24 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 ## [Unreleased]
 
 ### Added
+- `POST /token?grant_type=id_token` — native sign-in
+  (`signInWithIdToken()`): verifies a Google ID token (issuer, audience,
+  signature against Google's JWKS, nonce) and returns a session.
+  `GOOGLE_CLIENT_ID` may now be comma-separated so native app client ids are
+  accepted as `aud`, mirroring `GOTRUE_EXTERNAL_GOOGLE_CLIENT_ID`. GitHub
+  issues no ID tokens and is refused, like real GoTrue. (2026-07-22)
+- Secure password change: `GET /reauthenticate` sends a nonce to the user's
+  email (or phone, with `message_id` in the response), and with
+  `SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION="true"` a password
+  change on a session older than 24 hours must present that nonce
+  (`updateUser({password, nonce})`). Error shapes match GoTrue:
+  `reauthentication_needed` (400), `reauthentication_not_valid` (422).
+  The reauthentication email is code-only — the nonce is redeemable only
+  through `PUT /user`, never `/verify` or `/resend`. (2026-07-22)
+- e2e: reauthentication flow (including the revoked-session nonce path and a
+  spent-nonce replay), id_token grant error surface, phone-change
+  confirmation flow, identity-link authorize redirect. 165 checks total.
+  (2026-07-22)
 - GitHub Actions CI (`.github/workflows/ci.yml`): typecheck, e2e against a
   backgrounded `wrangler dev`, and coverage with a 78% line floor plus an
   uploaded HTML report. (2026-07-21)

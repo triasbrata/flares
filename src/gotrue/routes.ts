@@ -8,7 +8,7 @@ import {
   session as sessionTable,
   user as userTable,
 } from "../db/schema";
-import { bearerFrom, verifyAccessToken } from "../lib/jwt";
+import { bearerFrom, verifyAccessToken, type AccessTokenClaims } from "../lib/jwt";
 import { errors, GotrueError } from "./errors";
 import {
   consumeOtp,
@@ -48,7 +48,7 @@ import {
   rotateSession,
   startSession,
 } from "./session";
-import { toGotrueUser, parseJson } from "./user";
+import { publicEmail, toGotrueUser, parseJson } from "./user";
 
 type Vars = { auth: Auth; db: Db };
 
@@ -161,6 +161,54 @@ async function loadUser(db: Db, id: string) {
   const row = await db.query.user.findFirst({ where: eq(userTable.id, id) });
   if (!row) throw errors.notFound("user_not_found", "User not found");
   return row;
+}
+
+/**
+ * Enforces SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION: changing the
+ * password on a session older than 24 hours requires a nonce issued by
+ * GET /reauthenticate. A recent sign-in is proof enough of identity — the
+ * same rule (and the same error shapes) as GoTrue's UserUpdate.
+ */
+async function requireReauthentication(
+  db: Db,
+  env: Env,
+  claims: AccessTokenClaims,
+  current: Awaited<ReturnType<typeof loadUser>>,
+  nonce: string | undefined,
+): Promise<void> {
+  if (env.SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION !== "true") return;
+
+  const sessionRow = claims.session_id
+    ? await db.query.session.findFirst({ where: eq(sessionTable.id, claims.session_id) })
+    : undefined;
+  const recent =
+    sessionRow && Date.now() < new Date(sessionRow.createdAt).getTime() + 24 * 3_600_000;
+  if (recent) return;
+
+  if (!nonce) {
+    throw errors.badRequest(
+      "reauthentication_needed",
+      "Password update requires reauthentication",
+    );
+  }
+
+  const invalidNonce = () =>
+    errors.unprocessable("reauthentication_not_valid", "Nonce has expired or is invalid");
+
+  const email = publicEmail(current);
+  const identifier = email || current.phone || "";
+  if (!identifier) throw invalidNonce();
+
+  try {
+    await consumeOtp(db, {
+      type: "reauthentication",
+      token: nonce,
+      identifier,
+      channel: email ? "email" : "sms",
+    });
+  } catch {
+    throw invalidNonce();
+  }
 }
 
 /** Builds the user payload, including linked identities and enrolled factors. */
@@ -470,6 +518,70 @@ gotrue.post("/token", async (c) => {
     return c.json(await rotateSession(auth, db, c.env, body.refresh_token));
   }
 
+  // grant_type=id_token — `signInWithIdToken()`: a native SDK (Google One
+  // Tap, Sign in with Google on Android/iOS) hands the app an ID token, and
+  // the app trades it here for a session. Verification (issuer, audience,
+  // signature against the provider's JWKS, nonce) is better-auth's.
+  if (grantType === "id_token") {
+    if (!body.id_token) throw errors.invalidRequest("id_token required");
+    const provider = body.provider;
+    if (!provider) throw errors.invalidRequest("provider or client_id and issuer required");
+    if (!isSocialProvider(provider)) {
+      // GoTrue routes unknown providers into its custom-OIDC path, which is
+      // not offered here.
+      throw errors.badRequest(
+        "validation_failed",
+        `Custom OIDC provider "${provider}" not allowed`,
+      );
+    }
+    if (!providerEnabled(c.env, provider)) {
+      throw errors.badRequest("provider_disabled", `Provider (${provider}) is not enabled`);
+    }
+
+    let result: Awaited<ReturnType<typeof auth.api.signInSocial>>;
+    try {
+      result = await auth.api.signInSocial({
+        body: {
+          provider,
+          idToken: {
+            token: body.id_token,
+            accessToken: body.access_token,
+            nonce: body.nonce,
+          },
+        },
+      });
+    } catch (err) {
+      const code = (err as { body?: { code?: string } })?.body?.code ?? "";
+      if (code === "ID_TOKEN_NOT_SUPPORTED" || code === "PROVIDER_NOT_FOUND") {
+        throw errors.badRequest(
+          "validation_failed",
+          `Custom OIDC provider "${provider}" not allowed`,
+        );
+      }
+      if (code === "INVALID_TOKEN" || code === "FAILED_TO_GET_USER_INFO") {
+        throw errors.invalidRequest("Bad ID token");
+      }
+      if (code === "USER_EMAIL_NOT_FOUND") {
+        throw errors.invalidRequest("Bad ID token");
+      }
+      throw mapAuthError(err, { oauth: true });
+    }
+    if (!("token" in result) || !result.token || !result.user) {
+      throw errors.invalidRequest("Bad ID token");
+    }
+
+    await db
+      .update(userTable)
+      .set({
+        lastSignInAt: new Date(),
+        appMetadata: JSON.stringify({ provider, providers: [provider] }),
+        updatedAt: new Date(),
+      })
+      .where(eq(userTable.id, result.user.id));
+
+    return c.json(await issueSession(auth, db, c.env, result.token));
+  }
+
   throw errors.unsupportedGrantType(`unsupported grant type: ${grantType ?? ""}`);
 });
 
@@ -488,12 +600,14 @@ gotrue.put("/user", async (c) => {
     email?: string;
     phone?: string;
     password?: string;
+    nonce?: string;
     data?: Record<string, unknown>;
   }>().catch(() => ({}) as Record<string, never>);
 
   const current = await loadUser(db, claims.sub);
 
   if (body.password) {
+    await requireReauthentication(db, c.env, claims, current, body.nonce);
     await setPassword(auth, c.env, claims.sub, body.password);
   }
 
@@ -565,6 +679,53 @@ gotrue.put("/user", async (c) => {
   }
 
   return c.json(await userResponse(db, claims.sub));
+});
+
+/**
+ * GET /reauthenticate — sends a nonce to the user's email (or phone for
+ * phone-only accounts). `updateUser({password, nonce})` presents it back
+ * through PUT /user when secure password change is enabled.
+ */
+gotrue.get("/reauthenticate", async (c) => {
+  const db = c.var.db;
+  const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
+  const current = await loadUser(db, claims.sub);
+
+  const email = publicEmail(current);
+  const phone = current.phone ?? "";
+
+  if (!email && !phone) {
+    throw errors.badRequest(
+      "validation_failed",
+      "Reauthentication requires the user to have an email or a phone number",
+    );
+  }
+
+  if (email) {
+    if (!current.emailConfirmedAt) {
+      throw errors.unprocessable("email_not_confirmed", "Please verify your email first.");
+    }
+    await limitEmailSend(db, c, email);
+    await issueOtp(db, c.env, {
+      userId: current.id,
+      identifier: email,
+      type: "reauthentication",
+    });
+    return c.json({});
+  }
+
+  if (!current.phoneConfirmedAt) {
+    throw errors.unprocessable("phone_not_confirmed", "Please verify your phone first.");
+  }
+  await limitSmsSend(db, c, phone);
+  await issueOtp(db, c.env, {
+    userId: current.id,
+    identifier: phone,
+    type: "reauthentication",
+    channel: "sms",
+  });
+  // Phone delivery reports a message id, like the other SMS-sending endpoints.
+  return c.json({ message_id: crypto.randomUUID() });
 });
 
 /**

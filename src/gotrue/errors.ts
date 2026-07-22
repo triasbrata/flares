@@ -54,6 +54,9 @@ export const errors = {
 
   /** OAuth2-envelope variants, for /token only. */
   invalidGrant: (msg: string) => new GotrueError(400, "invalid_grant", msg, { oauth: true }),
+  // GoTrue really does emit "invalid request" with a space here (see its
+  // IdTokenGrant handler); kept verbatim for wire compatibility.
+  invalidRequest: (msg: string) => new GotrueError(400, "invalid request", msg, { oauth: true }),
   unsupportedGrantType: (msg: string) =>
     new GotrueError(400, "unsupported_grant_type", msg, { oauth: true }),
 };

@@ -15,10 +15,14 @@ export type SocialProvider = (typeof SOCIAL_PROVIDERS)[number];
 
 /** A provider counts as configured only when both credentials are present. */
 export function enabledProviders(env: Env) {
-  const providers: Record<string, { clientId: string; clientSecret: string }> = {};
+  const providers: Record<string, { clientId: string | string[]; clientSecret: string }> = {};
   if (env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
+    // Comma-separated, like GOTRUE_EXTERNAL_GOOGLE_CLIENT_ID: the first id is
+    // used for the web OAuth flow; every id is an acceptable `aud` when
+    // verifying a native sign-in's ID token (iOS/Android apps have their own).
+    const ids = env.GOOGLE_CLIENT_ID.split(",").map((s) => s.trim()).filter(Boolean);
     providers.google = {
-      clientId: env.GOOGLE_CLIENT_ID,
+      clientId: ids.length === 1 ? ids[0]! : ids,
       clientSecret: env.GOOGLE_CLIENT_SECRET,
     };
   }
