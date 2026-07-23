@@ -28,8 +28,18 @@ Every code change must add an entry under `[Unreleased]` in the same commit
   presence shown), `PUT {key,value}` sets one (unknown/non-overridable keys and
   non-string values rejected 400), `DELETE /config/:key` reverts to env.
   (2026-07-23)
+- Admin RLS-policy surface `/admin/v1/policies` (same service-role gate):
+  `GET` lists policies (`?table=` filters), `POST` creates one
+  (`{name?, table, operation, roles?, using, check}` — Postgres CREATE POLICY
+  vocabulary), `PATCH /policies/:id` partially updates, `DELETE /policies/:id`
+  removes. Expressions are compile-checked on write (rejects `auth.jwt()` and
+  `;`), the table must be exposable, and changes take effect on the next
+  `/rest/v1` request — the wire replacement for hand-running SQL against
+  `rest_policy`. (2026-07-23)
 - e2e: `test/e2e/auth/config.test.ts` (admin config gating, secret redaction,
-  validation, live-override-takes-effect, revert-on-delete) and
+  validation, live-override-takes-effect, revert-on-delete),
+  `test/e2e/rest/policies.test.ts` (policy CRUD, validation, live effect on
+  `/rest/v1`) and
   `test/e2e/rest/hardening.test.ts` (select-alias injection and over-deep logic
   tree rejected, no SQLite internals leaked). (2026-07-23)
 - PostgREST-compatible data REST surface at `/rest/v1/:table`

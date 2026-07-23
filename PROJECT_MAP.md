@@ -227,14 +227,19 @@ Keywords: PostgREST errors, PGRST codes, SQLSTATE.
 
 ## Admin layer (`src/admin/`)
 
-### `src/admin/routes.ts` (~90 lines)
+### `src/admin/routes.ts` (~240 lines)
 Exports the `admin` Hono router, mounted at `/admin/v1`. Service-role-gated
 (accepts the env `SERVICE_ROLE_KEY` or its config override; anon is forbidden
-403) — deliberately outside `/rest/v1` so the `config` table stays hidden from
-the PostgREST surface. Routes: `GET /config` (list overrides, secret values
-redacted), `PUT /config` (`{key,value}`; rejects unknown/non-overridable keys
-and non-string values 400), `DELETE /config/:key` (revert to env). Errors use
-the GoTrue envelope. Keywords: admin, runtime config endpoint, service role.
+403) — deliberately outside `/rest/v1` so the `config` and `rest_policy`
+tables stay hidden from the PostgREST surface. Config routes: `GET /config`
+(list overrides, secret values redacted), `PUT /config` (`{key,value}`;
+rejects unknown/non-overridable keys and non-string values 400),
+`DELETE /config/:key` (revert to env). Policy routes (RLS management over the
+wire): `GET /policies[?table=]`, `POST /policies` (`{name?, table, operation,
+roles?, using, check}`; operation enum, table must be exposable, expressions
+compile-checked — `auth.jwt()` and `;` rejected), `PATCH /policies/:id`,
+`DELETE /policies/:id` (404 on missing id). Errors use the GoTrue envelope.
+Keywords: admin, runtime config endpoint, RLS policy management, service role.
 
 ## Lib (`src/lib/`)
 
@@ -345,7 +350,8 @@ concurrently.
   Apple token),
   `redirects` (redirect_to allowlist), `pkce`, `identities`,
   `signout-scopes`, `phone` (incl. phone change + SMS reauthentication),
-  `mfa-totp`.
+  `mfa-totp`, `config` (`/admin/v1/config` gating, secret redaction,
+  live override + revert).
 - `rest/rest.test.ts` — the `/rest/v1` suite: CRUD via `.from()`, RLS per
   role (anon deny, own-rows policies, service_role bypass, 42501 on
   spoofed writes), filters/order/pagination, count+head, single/maybeSingle,
@@ -354,6 +360,11 @@ concurrently.
   userland tables + policies via `wrangler d1 execute --local` at suite
   start — the developer-migration path, not a server back door. `helpers.ts`
   additionally exports `SERVICE` + `serviceClient()`.
+- `rest/hardening.test.ts` — `/rest/v1` abuse cases: select-alias injection
+  rejected, over-deep `or=` trees rejected, no SQLite internals in errors.
+- `rest/policies.test.ts` — `/admin/v1/policies` CRUD: gating, validation
+  (operation enum, exposable table, expression compile check), live effect
+  on `/rest/v1`, patch/delete incl. 404s.
 
 Keywords: e2e tests, supabase-js client, wire compatibility.
 
