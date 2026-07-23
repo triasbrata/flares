@@ -85,7 +85,13 @@ export function restErrorResponse(c: Context, err: unknown): Response {
   if (err instanceof RestError) {
     return c.json(err.toBody(), err.status as 400);
   }
-  const message = err instanceof Error ? err.message : "Unexpected failure, please retry";
-  // XX000 = Postgres "internal_error"; what PostgREST forwards on a crash.
-  return c.json({ code: "XX000", details: null, hint: null, message }, 500);
+  // A non-RestError reaching here is an unexpected fault (a raw D1/SQLite
+  // error, most often). Its message can disclose schema or internals, so it is
+  // logged server-side and the client gets a generic body. XX000 = Postgres
+  // "internal_error", what PostgREST forwards on a crash.
+  console.error("rest: unhandled error", err);
+  return c.json(
+    { code: "XX000", details: null, hint: null, message: "Internal server error" },
+    500,
+  );
 }

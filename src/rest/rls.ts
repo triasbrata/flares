@@ -40,11 +40,12 @@ export interface RestAuthContext {
  * same static key) in `Authorization: Bearer`.
  */
 export async function resolveRestAuth(
-  c: { env: Env; req: { header(name: string): string | undefined } },
+  env: Env,
+  c: { req: { header(name: string): string | undefined } },
   auth: Auth,
 ): Promise<RestAuthContext> {
-  const anonKey = c.env.ANON_KEY;
-  const serviceKey = c.env.SERVICE_ROLE_KEY;
+  const anonKey = env.ANON_KEY;
+  const serviceKey = env.SERVICE_ROLE_KEY;
   if (!anonKey && !serviceKey) {
     throw new Error("Server is missing ANON_KEY and SERVICE_ROLE_KEY");
   }

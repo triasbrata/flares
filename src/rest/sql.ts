@@ -28,7 +28,11 @@ const OP_SQL: Record<string, string> = {
 };
 
 function quote(identifier: string): string {
-  return `"${identifier}"`;
+  // Double any embedded quote so a value can never break out of the identifier.
+  // Table/column names are already catalog-validated and aliases are checked
+  // against IDENT in the parser; this is the last line against identifier
+  // injection regardless.
+  return `"${identifier.replaceAll('"', '""')}"`;
 }
 
 export function assertColumn(table: TableInfo, column: string): string {

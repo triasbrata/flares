@@ -15,16 +15,19 @@ Stack: Cloudflare Workers · Hono 4 · better-auth 1.6 · drizzle-orm (D1/SQLite
 
 ## Entry & core
 
-### `src/index.ts` (~95 lines)
-Worker entry. Hono app wiring: CORS middleware (from `ALLOWED_ORIGINS`),
-per-request `createAuth`/`createDb` injection into context vars, API-key gate
-(`requireApiKey`) over `/auth/v1/*`, mounts the `rest` router at `/rest/v1`
-and the `gotrue` router at `BASE_PATH`. `app.onError` picks the error
-envelope by path: PostgREST body under `/rest/v1`, GoTrue body elsewhere
+### `src/index.ts` (~105 lines)
+Worker entry. Hono app wiring: CORS middleware (from `ALLOWED_ORIGINS`; with
+`"*"` the literal wildcard is returned rather than a reflected origin, since
+`credentials` is enabled), a `/auth/v1/*` middleware that resolves config
+overrides once (`resolveConfig`) and injects `cfg`/`auth` into context vars,
+API-key gate (`requireApiKey`, accepts env or config-override keys) over
+`/auth/v1/*`, mounts the `rest` router at `/rest/v1`, the `admin` router at
+`/admin/v1`, and the `gotrue` router at `BASE_PATH`. `app.onError` picks the
+error envelope by path: PostgREST body under `/rest/v1`, GoTrue body elsewhere
 (Hono ignores a sub-app's own onError once mounted with `.route()`). Also
-serves `GET /health`, `GET /auth/v1/health`, `GET /auth/v1/settings`.
-Default export = Worker fetch handler.
-Keywords: entrypoint, middleware, CORS, apikey gate, route mounting.
+serves `GET /health`, `GET /auth/v1/health`, `GET /auth/v1/settings` (from the
+effective `cfg`). Default export = Worker fetch handler.
+Keywords: entrypoint, middleware, CORS, apikey gate, config resolution, route mounting.
 
 ### `src/auth.ts` (~175 lines)
 better-auth factory. Exports: `BASE_PATH` (`/auth/v1`), `SOCIAL_PROVIDERS`
@@ -50,6 +53,8 @@ Bindings: `DB` (D1), `EMAIL?` (send_email). Secrets: `BETTER_AUTH_SECRET`,
 `ADDITIONAL_REDIRECT_URLS`, `OTP_EXPIRY_MINUTES`, `SMS_BACKEND`,
 `SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION` (secure password change),
 `REST_MAX_ROWS` (cap on rows per `/rest/v1` GET, default 1000).
+Every var here except `BETTER_AUTH_SECRET` can be overridden at runtime from
+the `config` table without a redeploy (see `src/lib/config.ts`).
 Keywords: environment variables, bindings, configuration.
 
 ## GoTrue layer (`src/gotrue/`)
@@ -220,17 +225,40 @@ PGRST200 relationship, PGRST202 function, PGRST205 table, PGRST301 jwt,
 parses these — distinct from the GoTrue envelope.
 Keywords: PostgREST errors, PGRST codes, SQLSTATE.
 
+## Admin layer (`src/admin/`)
+
+### `src/admin/routes.ts` (~90 lines)
+Exports the `admin` Hono router, mounted at `/admin/v1`. Service-role-gated
+(accepts the env `SERVICE_ROLE_KEY` or its config override; anon is forbidden
+403) — deliberately outside `/rest/v1` so the `config` table stays hidden from
+the PostgREST surface. Routes: `GET /config` (list overrides, secret values
+redacted), `PUT /config` (`{key,value}`; rejects unknown/non-overridable keys
+and non-string values 400), `DELETE /config/:key` (revert to env). Errors use
+the GoTrue envelope. Keywords: admin, runtime config endpoint, service role.
+
 ## Lib (`src/lib/`)
 
-### `src/lib/apikey.ts` (~70 lines)
-`requireApiKey(exempt)` middleware — requires `apikey` header (or query) to
-equal `ANON_KEY` or `SERVICE_ROLE_KEY`; exempt list for public paths
-(jwks, callbacks, health). Also exports `safeEqual` (constant-time compare,
-reused by the REST role resolver). Keywords: apikey, anon key, service role.
+### `src/lib/apikey.ts` (~75 lines)
+`requireApiKey(exempt)` middleware — requires `apikey` header (or bearer) to
+equal `ANON_KEY` or `SERVICE_ROLE_KEY`; accepts both the env value and any
+config-table override of each (so a bad override cannot lock the gate); exempt
+list for public paths (jwks, callbacks, health). Also exports `safeEqual`
+(constant-time compare, reused by the REST role resolver and the admin gate).
+Keywords: apikey, anon key, service role.
 
-### `src/lib/jwt.ts` (~40 lines)
-`AccessTokenClaims`, `bearerFrom(header)`, `verifyAccessToken(auth, token)` —
-verifies against the jwks via jose. Keywords: bearer token, JWT verification.
+### `src/lib/config.ts` (~215 lines)
+Runtime configuration overrides. `CONFIG_KEYS` (every `Env` tunable except
+`BETTER_AUTH_SECRET`), `SECRET_KEYS` (encrypted-at-rest subset), `isConfigKey`,
+`isSecretKey`, `encryptValue`/`decryptValue` (AES-GCM keyed on
+`BETTER_AUTH_SECRET`), `resolveConfig(env, db)` (overlay overrides onto env,
+once per request), `setConfig`/`deleteConfig`/`listConfig` (secret values
+redacted in the listing). Reads/writes the `config` table.
+Keywords: runtime config, overrides, encryption, no-redeploy settings.
+
+### `src/lib/jwt.ts` (~45 lines)
+`AccessTokenClaims` (incl. `aal`), `bearerFrom(header)`,
+`verifyAccessToken(auth, token)` — verifies against the jwks via jose with the
+signing algorithm pinned to `ES256`. Keywords: bearer token, JWT verification.
 
 ### `src/lib/totp.ts` (~135 lines)
 RFC 6238 TOTP from scratch (WebCrypto HMAC-SHA1). Exports: `generateSecret`,
@@ -272,6 +300,7 @@ Drizzle schema — single source of truth. Tables:
 | `mfa_challenge` | MFA challenges |
 | `rate_limit` | fixed-window rate limit counters |
 | `rest_policy` | RLS policies for `/rest/v1` (table, operation, roles, USING/CHECK SQL) |
+| `config` | runtime `Env` overrides (key, value, `encrypted` flag); secret values AES-GCM-encrypted |
 
 Also exports combined `schema` object for drizzle.
 Keywords: database schema, tables, columns, D1, SQLite.
@@ -279,7 +308,8 @@ Keywords: database schema, tables, columns, D1, SQLite.
 ### `migrations/`
 Generated D1 migrations, applied in order: `0000_init`, `0001_otp`,
 `0002_gaps`, `0003_oauth`, `0004_phone`, `0005_mfa`,
-`0006_short_naoko` (rest_policy). `meta/` = drizzle-kit
+`0006_short_naoko` (rest_policy), `0007_condemned_susan_delgado` (config).
+`meta/` = drizzle-kit
 journal/snapshots. Never edit applied migrations — add new ones via
 `pnpm db:generate`. Keywords: migrations, drizzle-kit.
 

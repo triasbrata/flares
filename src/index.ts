@@ -1,16 +1,18 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 
-import { BASE_PATH, createAuth, type Auth } from "./auth";
+import { BASE_PATH, createAuth, createDb, type Auth } from "./auth";
+import { admin } from "./admin/routes";
 import type { Env } from "./env";
 import { errorResponse } from "./gotrue/errors";
 import { requireApiKey } from "./lib/apikey";
+import { resolveConfig } from "./lib/config";
 import { gotrue } from "./gotrue/routes";
 import { buildSettings } from "./gotrue/settings";
 import { restErrorResponse } from "./rest/errors";
 import { rest } from "./rest/routes";
 
-type Vars = { auth: Auth };
+type Vars = { auth: Auth; cfg: Env };
 
 const app = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -19,7 +21,12 @@ app.use(
   cors({
     origin: (origin, c) => {
       const allowed = (c.env.ALLOWED_ORIGINS ?? "*").trim();
-      if (allowed === "*") return origin ?? "*";
+      // credentials:true is set below, so a reflected arbitrary origin would let
+      // any site make credentialed requests (the /callback flow rides a
+      // better-auth cookie). With "*" the wildcard is returned literally, which
+      // browsers refuse to pair with credentials — exactly the intended block.
+      // A real allow-list still reflects only its members.
+      if (allowed === "*") return "*";
       const list = allowed.split(",").map((s: string) => s.trim());
       return origin && list.includes(origin) ? origin : null;
     },
@@ -40,7 +47,12 @@ app.use(
 );
 
 app.use(`${BASE_PATH}/*`, async (c, next) => {
-  c.set("auth", createAuth(c.env));
+  // Resolve config overrides once for the whole GoTrue surface, then build auth
+  // against the effective env. Downstream (the apikey gate, /settings, the
+  // gotrue sub-router) reads c.var.cfg so a panel change lands without redeploy.
+  const cfg = await resolveConfig(c.env, createDb(c.env));
+  c.set("cfg", cfg);
+  c.set("auth", createAuth(cfg));
   await next();
 });
 
@@ -72,7 +84,11 @@ app.get(`${BASE_PATH}/health`, (c) =>
   c.json({ version: "flares", name: "GoTrue", description: "GoTrue-compatible auth" }),
 );
 
-app.get(`${BASE_PATH}/settings`, (c) => c.json(buildSettings(c.env)));
+app.get(`${BASE_PATH}/settings`, (c) => c.json(buildSettings(c.var.cfg ?? c.env)));
+
+// Admin config surface. Service-role-gated in its own router (src/admin), so
+// it sits outside the GoTrue apikey middleware — like /rest/v1 below.
+app.route("/admin/v1", admin);
 
 // PostgREST-shaped data endpoints (supabase-js `.from()`), RLS-enforced.
 // The router does its own key/JWT gating and emits PostgREST error bodies,

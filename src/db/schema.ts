@@ -294,6 +294,29 @@ export const restPolicy = sqliteTable(
   (t) => [index("rest_policy_table_idx").on(t.tableName)],
 );
 
+/**
+ * Runtime configuration overrides, editable without a redeploy.
+ *
+ * Each row overrides one `Env` var: at request time `resolveConfig` overlays
+ * these onto the deployment's env (see src/lib/config.ts). Secret-classed keys
+ * (provider secrets, static API keys) are stored encrypted with
+ * BETTER_AUTH_SECRET and flagged here; `BETTER_AUTH_SECRET` itself is never
+ * overridable, so a D1 leak cannot yield the key that decrypts the rest.
+ *
+ * This table is part of `schema`, so introspection lists it as internal and
+ * the /rest/v1 surface never exposes it — it is reached only through the
+ * service-role-gated admin config endpoint.
+ */
+export const config = sqliteTable("config", {
+  /** The `Env` var name this row overrides, e.g. "DISABLE_SIGNUP". */
+  key: text("key").primaryKey(),
+  /** Plaintext value, or AES-GCM ciphertext when `encrypted` is set. */
+  value: text("value").notNull(),
+  /** 1 when `value` is encrypted (secret-classed key). */
+  encrypted: integer("encrypted", { mode: "boolean" }).notNull().default(false),
+  updatedAt: integer("updatedAt", { mode: "timestamp" }).notNull(),
+});
+
 export const schema = {
   user,
   session,
@@ -307,4 +330,5 @@ export const schema = {
   mfaChallenge,
   rateLimit,
   restPolicy,
+  config,
 };

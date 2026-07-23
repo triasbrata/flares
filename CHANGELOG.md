@@ -11,6 +11,27 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 ## [Unreleased]
 
 ### Added
+- Runtime configuration overrides: the new `config` table (migration `0007`,
+  `src/lib/config.ts`) lets every `Env` tunable be changed at request time
+  without a redeploy. `resolveConfig(env, db)` overlays overrides onto the
+  deployment env once per request; handlers read the effective config (the
+  gotrue/rest routers thread it as `c.var.cfg`, `createAuth` is built against
+  it). Secret-classed keys (`ANON_KEY`, `SERVICE_ROLE_KEY`, provider secrets,
+  `SMS_ACCOUNT_SID`/`SMS_AUTH_TOKEN`) are stored AES-GCM-encrypted with
+  `BETTER_AUTH_SECRET`; everything else is plaintext. `BETTER_AUTH_SECRET`
+  itself is never overridable (it is the key that decrypts the rest). For the
+  apikey gate, both the env value and any override are accepted so a bad/typo'd
+  override cannot lock the operator out. (2026-07-23)
+- Admin config surface `/admin/v1/config` (`src/admin/routes.ts`),
+  service-role-gated and outside the PostgREST surface so the `config` table
+  stays hidden: `GET` lists overrides (secret values redacted, only their
+  presence shown), `PUT {key,value}` sets one (unknown/non-overridable keys and
+  non-string values rejected 400), `DELETE /config/:key` reverts to env.
+  (2026-07-23)
+- e2e: `test/e2e/auth/config.test.ts` (admin config gating, secret redaction,
+  validation, live-override-takes-effect, revert-on-delete) and
+  `test/e2e/rest/hardening.test.ts` (select-alias injection and over-deep logic
+  tree rejected, no SQLite internals leaked). (2026-07-23)
 - PostgREST-compatible data REST surface at `/rest/v1/:table`
   (`src/rest/`): `supabase-js .from()` works unmodified against any table
   created by the developer's own D1 migrations (tables discovered at
@@ -82,6 +103,30 @@ Every code change must add an entry under `[Unreleased]` in the same commit
   in scope — under a gateable `oauth-live` environment. (2026-07-21)
 - `CLAUDE.md`, `PROJECT_MAP.md`, and this changelog; documentation-sync rule
   for all future changes. (2026-07-21)
+
+### Security
+- `/rest/v1` identifier injection closed: `select` aliases are now validated as
+  plain identifiers in the parser, and `quote()` (`src/rest/sql.ts`) doubles any
+  embedded `"` so no caller-chosen token can break out of a quoted identifier.
+- `/rest/v1` no longer forwards raw D1/SQLite error text to clients: an
+  unexpected fault is logged server-side and answered with a generic `XX000`
+  body (`src/rest/errors.ts`).
+- `/rest/v1` `or=`/`and=` logic trees are capped at 10 levels of nesting
+  (`src/rest/parser.ts`), so a crafted query cannot recurse the parser into a
+  stack overflow.
+- Online brute force bounded: password sign-in (`/token?grant_type=password`),
+  OTP/token verification (`/verify`), and MFA code checks
+  (`/factors/:id/verify`) now pass through `enforceRateLimit` (10 attempts per
+  5-minute window, per identity and per client IP).
+- MFA factor management (`POST`/`DELETE /factors`) requires an `aal2` session
+  once the user has any verified factor, so a stolen `aal1` token cannot strip a
+  victim's second factor.
+- Access-token verification pins the signing algorithm to `ES256`
+  (`src/lib/jwt.ts`), removing an algorithm-confusion path.
+- CORS no longer reflects an arbitrary `Origin` while `credentials` is enabled:
+  with `ALLOWED_ORIGINS="*"` the literal wildcard is returned (which browsers
+  refuse to pair with credentials); an explicit allow-list still reflects only
+  its members (`src/index.ts`).
 
 ### Changed
 - The e2e suite is split, converted to TypeScript and moved onto the

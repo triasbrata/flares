@@ -27,18 +27,24 @@ export function safeEqual(a: string, b: string): boolean {
  * authorisation still comes from the access token.
  */
 export function requireApiKey(exempt: readonly string[]) {
-  return async (c: Context<{ Bindings: Env }>, next: Next) => {
+  return async (c: Context<{ Bindings: Env; Variables: { cfg?: Env } }>, next: Next) => {
     const path = new URL(c.req.url).pathname;
     if (exempt.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) {
       return next();
     }
 
-    const anon = c.env.ANON_KEY;
-    const service = c.env.SERVICE_ROLE_KEY;
+    // Both the deployment env keys and any config-table override are accepted,
+    // so rotating a key from the admin panel cannot lock out a caller still
+    // holding the previous value (and a bad override cannot brick the gate).
+    const cfg = c.get("cfg");
+    const anonKeys = [c.env.ANON_KEY, cfg?.ANON_KEY].filter((k): k is string => Boolean(k));
+    const serviceKeys = [c.env.SERVICE_ROLE_KEY, cfg?.SERVICE_ROLE_KEY].filter(
+      (k): k is string => Boolean(k),
+    );
 
     // Fail closed. A deployment with no keys configured would otherwise
     // silently accept every caller.
-    if (!anon && !service) {
+    if (anonKeys.length === 0 && serviceKeys.length === 0) {
       throw errors.internal("Server is missing ANON_KEY and SERVICE_ROLE_KEY");
     }
 
@@ -56,8 +62,8 @@ export function requireApiKey(exempt: readonly string[]) {
     }
 
     const valid =
-      (anon ? safeEqual(presented, anon) : false) ||
-      (service ? safeEqual(presented, service) : false) ||
+      anonKeys.some((k) => safeEqual(presented, k)) ||
+      serviceKeys.some((k) => safeEqual(presented, k)) ||
       // A caller holding a valid access token is legitimate even if the key
       // header is absent; the token itself is verified downstream.
       Boolean(bearer && presented === bearer && bearer.split(".").length === 3);

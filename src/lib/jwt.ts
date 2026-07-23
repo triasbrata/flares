@@ -8,6 +8,8 @@ export interface AccessTokenClaims extends JWTPayload {
   role?: string;
   session_id?: string;
   is_anonymous?: boolean;
+  /** Authenticator assurance level of the session: "aal1" or "aal2". */
+  aal?: string;
 }
 
 export function bearerFrom(header: string | undefined | null): string | null {
@@ -32,7 +34,10 @@ export async function verifyAccessToken(auth: Auth, token: string): Promise<Acce
 
   try {
     const keySet = createLocalJWKSet(jwks as Parameters<typeof createLocalJWKSet>[0]);
-    const { payload } = await jwtVerify(token, keySet);
+    // Pin the signing algorithm. Tokens are minted ES256 (see the jwt plugin in
+    // src/auth.ts); accepting any other algorithm would open an alg-confusion
+    // path where a caller picks how their token is verified.
+    const { payload } = await jwtVerify(token, keySet, { algorithms: ["ES256"] });
     if (!payload.sub) throw new Error("missing sub");
     return payload as AccessTokenClaims;
   } catch {
