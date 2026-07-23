@@ -1,4 +1,6 @@
 import type { account as accountTable, user as userTable } from "../db/schema";
+import { parseJson } from "../lib/json";
+import { normalizePhone } from "../lib/sms";
 
 type UserRow = typeof userTable.$inferSelect;
 type AccountRow = typeof accountTable.$inferSelect;
@@ -35,18 +37,20 @@ export interface GotrueUser {
   is_sso_user: boolean;
 }
 
-export function parseJson(value: unknown): Record<string, unknown> {
-  if (typeof value !== "string" || value.length === 0) return {};
-  try {
-    const parsed = JSON.parse(value);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-}
+export { parseJson };
 
-/** Reserved domain for the placeholder address on phone-only accounts. */
-const PHONE_EMAIL_SUFFIX = "@phone.flares.local";
+/**
+ * better-auth requires a unique, non-null email on every user, but a
+ * phone-only account has none. A synthetic address under this reserved domain
+ * stands in; `toGotrueUser` blanks it so it never reaches a client.
+ */
+export const PHONE_EMAIL_DOMAIN = "phone.flares.local";
+
+const PHONE_EMAIL_SUFFIX = `@${PHONE_EMAIL_DOMAIN}`;
+
+export function syntheticPhoneEmail(phone: string): string {
+  return `${normalizePhone(phone).replace("+", "")}${PHONE_EMAIL_SUFFIX}`;
+}
 
 /** The user's real email — "" for anonymous and phone-only (synthetic) accounts. */
 export function publicEmail(row: UserRow): string {

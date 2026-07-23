@@ -10,6 +10,32 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 
 ## [Unreleased]
 
+### Changed
+- Restructured the GoTrue surface (`src/gotrue/`) into a strict
+  handler → service → repository architecture with class-based constructor DI:
+  `handlers/` (HTTP parsing/response only), `services/` (business logic behind
+  `I*Service` interfaces), `repositories/` (all drizzle/D1 access behind
+  `I*Repository` interfaces), wired per request by `container.ts`
+  (`buildContainer`). `routes.ts` shrank from ~1385 lines of inline logic to
+  route registration only; the old mixed modules (`session.ts`, `otp.ts`,
+  `mfa.ts`, `oauth.ts`) were split into their service/repository halves. Wire
+  behavior is unchanged (full e2e suite passes). Duplicated helpers were
+  unified: `parseJson` → `src/lib/json.ts`, base64url/random tokens →
+  `src/lib/encoding.ts`, bearer-claims guard → `requireClaims` in
+  `src/lib/jwt.ts`, `mapAuthError` → `src/gotrue/errors.ts`,
+  `syntheticPhoneEmail`/`PHONE_EMAIL_DOMAIN` → `src/gotrue/user.ts`,
+  rate-limit policies → `services/ratelimit.service.ts`, `redirect_to`
+  validation → `src/gotrue/redirect.ts`. CLAUDE.md now documents the
+  architecture rules (handler → service → repository + DRY/KISS/SOLID) as
+  mandatory for all future development; admin/rest surfaces migrate in a
+  follow-up. (2026-07-23)
+- Credential-verification rate limit raised from 10 to 30 attempts per
+  5-minute window, matching GoTrue's `GOTRUE_RATE_LIMIT_VERIFY` default
+  (`services/ratelimit.service.ts`). (2026-07-23)
+- e2e: raw `GET /verify` link-click fetches (redirects, email-otp, apikey
+  suites) now send the per-run synthetic client IP, so repeated local runs
+  no longer trip the shared-IP verify rate limit. (2026-07-23)
+
 ### Added
 - Runtime configuration overrides: the new `config` table (migration `0007`,
   `src/lib/config.ts`) lets every `Env` tunable be changed at request time

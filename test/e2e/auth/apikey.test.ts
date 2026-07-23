@@ -4,7 +4,7 @@
  * reachable without one.
  */
 import { test } from "node:test";
-import { check, BASE_URL, ANON } from "../helpers.ts";
+import { check, BASE_URL, ANON, RUN_HEADERS } from "../helpers.ts";
 
 test("apikey", async (t) => {
   const noKey = await fetch(`${BASE_URL}/auth/v1/settings`);
@@ -21,6 +21,7 @@ test("apikey", async (t) => {
 
   const verifyPublic = await fetch(`${BASE_URL}/auth/v1/verify?token=bogus&type=magiclink`, {
     redirect: "manual",
+    headers: RUN_HEADERS,
   });
   await check(t, "emailed links work without an apikey", verifyPublic.status === 302,
     `status=${verifyPublic.status}`);

@@ -61,6 +61,40 @@ export const errors = {
     new GotrueError(400, "unsupported_grant_type", msg, { oauth: true }),
 };
 
+/**
+ * better-auth throws `APIError` with its own code vocabulary. Translate the
+ * cases GoTrue clients branch on; anything unmapped becomes a generic 400 so
+ * the shim never leaks better-auth's wording as if it were GoTrue's.
+ */
+export function mapAuthError(err: unknown, opts?: { oauth?: boolean }): GotrueError {
+  if (err instanceof GotrueError) return err;
+
+  const body = (err as { body?: { code?: string; message?: string } })?.body;
+  const code = body?.code ?? "";
+  const oauth = opts?.oauth ?? false;
+
+  switch (code) {
+    case "USER_ALREADY_EXISTS":
+      return new GotrueError(422, "user_already_exists", "User already registered");
+    case "INVALID_EMAIL_OR_PASSWORD":
+    case "INVALID_EMAIL":
+    case "INVALID_PASSWORD":
+      return oauth
+        ? errors.invalidGrant("Invalid login credentials")
+        : new GotrueError(400, "invalid_credentials", "Invalid login credentials");
+    case "EMAIL_NOT_VERIFIED":
+      return new GotrueError(400, "email_not_confirmed", "Email not confirmed");
+    case "PASSWORD_TOO_SHORT":
+      return new GotrueError(
+        422,
+        "weak_password",
+        "Password should be at least 6 characters",
+      );
+    default:
+      return new GotrueError(400, "validation_failed", body?.message ?? "Invalid request");
+  }
+}
+
 export function errorResponse(c: Context, err: unknown): Response {
   if (err instanceof GotrueError) {
     return c.json(err.toBody(), err.status as 400);

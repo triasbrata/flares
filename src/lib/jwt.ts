@@ -12,6 +12,18 @@ export interface AccessTokenClaims extends JWTPayload {
   aal?: string;
 }
 
+/** Resolves the caller from the `Authorization: Bearer <access token>` header. */
+export async function requireClaims(
+  auth: Auth,
+  header: string | undefined,
+): Promise<AccessTokenClaims> {
+  const token = bearerFrom(header);
+  if (!token) {
+    throw errors.unauthorized("no_authorization", "This endpoint requires a Bearer token");
+  }
+  return verifyAccessToken(auth, token);
+}
+
 export function bearerFrom(header: string | undefined | null): string | null {
   if (!header) return null;
   const [scheme, token] = header.split(" ");

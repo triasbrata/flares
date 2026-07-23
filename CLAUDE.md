@@ -62,16 +62,18 @@ Local setup: `cp .dev.vars.example .dev.vars`, fill `BETTER_AUTH_SECRET`,
 ```
 src/index.ts       Hono app: CORS, API-key gate, health/settings, mounts gotrue router
 src/auth.ts        better-auth instance — built PER REQUEST (D1 needs fetch scope)
-src/gotrue/        GoTrue-shaped handlers and request/response mapping
-  routes.ts        every /auth/v1/* route (the big one, ~1150 lines)
-  session.ts       access/refresh token issue + rotation
-  otp.ts           magic link, email/phone OTP issue + consume
-  oauth.ts         social login flow state (oauth_flow table)
-  mfa.ts           TOTP factors, challenges, aal2
-  user.ts          row → GoTrue user/identity JSON mapping
+src/gotrue/        GoTrue surface, layered handler → service → repository
+  routes.ts        route registration + per-request DI container middleware only
+  container.ts     GotrueContainer: wires repositories + services per request
+  handlers/        HTTP layer — parse request, call services, shape response
+  services/        business logic behind I*Service interfaces
+  repositories/    ALL drizzle/D1 access behind I*Repository interfaces
+  user.ts          row → GoTrue user/identity JSON mapping (pure)
+  redirect.ts      redirect_to origin allow-list (pure)
   settings.ts      GET /settings payload
-  errors.ts        GotrueError + error response shapes
-src/lib/           JWT verify, TOTP, rate limiting, mail + SMS backends, apikey gate
+  errors.ts        GotrueError + error shapes + mapAuthError
+src/lib/           JWT verify, TOTP, rate limiting, mail + SMS backends, apikey
+                   gate, json/encoding utils
 src/db/schema.ts   drizzle schema — single source of truth for tables
 migrations/        generated D1 migrations (never edit applied ones)
 test/e2e/          the only test suite (TS on node:test, run natively by
@@ -81,6 +83,39 @@ scripts/coverage/  istanbul source-instrumentation harness (workerd has no V8 ho
 ```
 
 Details per file (exports, routes, tables, env vars): see `PROJECT_MAP.md`.
+
+## Architecture rules (strict)
+
+Every feature surface follows **handler → service → repository**, applying
+**DRY, KISS, and SOLID** strictly. The GoTrue surface (`src/gotrue/`) is the
+reference implementation; new surfaces and refactors of existing ones
+(admin, rest) must converge on the same shape.
+
+- **Handler** (`handlers/`): HTTP only — parse/validate the request, call
+  services, shape the response. Never touches drizzle/D1 or better-auth
+  internals directly. One class per route area, constructor takes the
+  container.
+- **Service** (`services/`): all business logic. Class implementing an
+  `I*Service` interface; dependencies (repositories, other services, `Auth`,
+  `Env`) injected via constructor. Services never read the Hono context.
+- **Repository** (`repositories/`): the only layer that runs drizzle/D1
+  queries. Class implementing an `I*Repository` interface, constructor takes
+  `Db`, one class per table/aggregate. No business rules here.
+- **Wiring**: a per-request container (`container.ts` — `buildContainer`)
+  constructs repositories → services and hands the container to handlers via
+  `c.var.svc`. Per-request is mandatory (D1 fetch scope), construction is
+  cheap (no I/O).
+- **DRY**: before writing a helper, check `src/lib/` and the existing
+  services — shared logic lives once (`parseJson` in `src/lib/json.ts`,
+  base64url/random tokens in `src/lib/encoding.ts`, bearer parsing in
+  `src/lib/jwt.ts`, rate-limit policies in `ratelimit.service.ts`).
+- **KISS**: no speculative abstraction. Interfaces exist per class for DI and
+  testability — do not add extra indirection (factories of factories, event
+  buses, generic base classes) without a concrete need.
+- **SOLID**: single responsibility per class; depend on the `I*` interface,
+  not the concrete class, in constructor parameters; extend by adding
+  services/repositories, not by growing existing ones past their
+  responsibility.
 
 ## Hard constraints
 
@@ -95,11 +130,12 @@ Details per file (exports, routes, tables, env vars): see `PROJECT_MAP.md`.
 - **GoTrue error shapes matter.** Use `errors.*` / `GotrueError` from
   `src/gotrue/errors.ts`; supabase-js parses these bodies.
 - **Phone users** are stored with a synthetic email
-  `<phone>@phone.flares.local` (`syntheticPhoneEmail` in `src/gotrue/otp.ts`)
+  `<phone>@phone.flares.local` (`syntheticPhoneEmail` in `src/gotrue/user.ts`)
   because better-auth requires an email. Preserve this invariant.
 - **Rate limiting** is D1-backed (`rate_limit` table, `src/lib/ratelimit.ts`).
-  New endpoints that send mail/SMS or accept credentials must call
-  `enforceRateLimit`.
+  New endpoints that send mail/SMS or accept credentials must go through
+  `RateLimitService` (`src/gotrue/services/ratelimit.service.ts`) or
+  `enforceRateLimit` directly on non-GoTrue surfaces.
 - **Secrets** (`BETTER_AUTH_SECRET`, `ANON_KEY`, `SERVICE_ROLE_KEY`, provider
   client secrets, Twilio creds) live in `.dev.vars` locally and
   `wrangler secret put` in prod. Never put them in `wrangler.jsonc` vars,
@@ -126,8 +162,10 @@ Details per file (exports, routes, tables, env vars): see `PROJECT_MAP.md`.
 ## Conventions
 
 - TypeScript, ESM, no default exports except the Worker entry (`src/index.ts`).
-- Route handlers stay in `src/gotrue/routes.ts`; logic that is reusable or
-  testable moves to a sibling module (`otp.ts`, `session.ts`, …).
+- New `/auth/v1` routes: register in `src/gotrue/routes.ts`, implement the
+  handler in `handlers/`, its logic in `services/`, its queries in
+  `repositories/`, and wire new classes in `container.ts` (see "Architecture
+  rules").
 - Commit style: conventional commits (`feat:`, `fix:`, `chore:`, `test:`,
   `docs:`), imperative mood, as in existing history.
 - Env vars: string-typed on `Env` (`src/env.d.ts`), boolean-ish ones compared

@@ -39,6 +39,7 @@ as in GoTrue),
 `createDb(env)` (drizzle over D1), `createAuth(env)`, types `Auth`, `Db`.
 **Built per request** — D1 only works in fetch scope; never module-scope this.
 Configures better-auth plugins (JWT/jwks, anonymous, phone), secret, providers.
+JWT claims use `parseJson` from `src/lib/json.ts`.
 Keywords: better-auth config, drizzle client, social provider registry.
 
 ### `src/env.d.ts` (~60 lines)
@@ -59,8 +60,17 @@ Keywords: environment variables, bindings, configuration.
 
 ## GoTrue layer (`src/gotrue/`)
 
-### `src/gotrue/routes.ts` (~1310 lines)
-All `/auth/v1/*` route handlers. Exports the `gotrue` Hono router.
+Layered **handler → service → repository** (see CLAUDE.md "Architecture
+rules"): `routes.ts` registers routes and builds the per-request container;
+`handlers/` parse HTTP and call services; `services/` hold business logic
+behind `I*Service` interfaces; `repositories/` own all drizzle/D1 access
+behind `I*Repository` interfaces. `container.ts` wires them per request.
+
+### `src/gotrue/routes.ts` (~90 lines)
+Route registration only. Exports the `gotrue` Hono router. Middleware builds
+`db`/`cfg`/`auth` (reusing app-level values when mounted under `src/index.ts`)
+plus the DI container (`buildContainer`) into `c.var.svc`; each route
+instantiates its handler class with the container.
 Route table:
 
 | Method | Path | Purpose |
@@ -85,63 +95,120 @@ Route table:
 | GET | `/user/identities/authorize` | start identity-link OAuth flow |
 | DELETE | `/user/identities/:identityId` | unlink identity |
 
-Internal helpers: user patch on signup/confirm (`MAILER_AUTOCONFIRM`),
-password update shape shared by `PUT /user` and recovery,
-`requireReauthentication` (nonce check for secure password change — sessions
-younger than 24h are exempt, GoTrue's rule). `grant_type=id_token` verifies a
-native SDK's ID token through better-auth (`signInSocial({idToken})`) —
-Google and Apple work, GitHub has no ID tokens and is refused.
-Keywords: endpoints, handlers, grant types, signup, login, logout, refresh,
-id_token, native sign-in, reauthentication, nonce.
+`grant_type=id_token` verifies a native SDK's ID token through better-auth
+(`signInSocial({idToken})`) — Google and Apple work, GitHub has no ID tokens
+and is refused.
+Keywords: endpoints, routing, DI container wiring.
 
-### `src/gotrue/session.ts` (~200 lines)
-Session/token issuance. Exports: `GotrueSession` (wire shape:
-`access_token`, `refresh_token`, `expires_in`, `expires_at`, `user`),
-`issueSession`, `rotateSession` (refresh-token rotation with reuse
-detection), `startSession`, `revokeSession`, `revokeUserSessions` (logout
-scopes). Access tokens signed via better-auth jwks; claims include `aal`,
-`session_id`, `amr`.
-Keywords: access token, refresh token rotation, session revocation, JWT claims.
+### `src/gotrue/container.ts` (~95 lines)
+Per-request DI container. Exports: `GotrueContainer` (interface: `cfg`,
+`auth`, `users`, `sessions`, `otp`, `mfa`, `oauth`, `verification`,
+`rateLimit` — all typed as `I*Service`), `buildContainer(db, cfg, auth)`,
+`GotrueVars`/`GotrueHonoEnv`/`GotrueContext` (Hono typing). Mail/SMS backends
+are injected as thunks so a misconfigured backend only fails requests that
+actually send.
+Keywords: dependency injection, container, per-request wiring.
 
-### `src/gotrue/otp.ts` (~275 lines)
-One-time token issue/consume for all channels. Exports: `OTP_TYPES`
-(`signup`, `magiclink`, `recovery`, `email_change`, `sms`, `phone_change`, …),
-`OtpType` (also covers `reauthentication`, which is deliberately outside
-`OTP_TYPES` so `/verify` and `/resend` refuse it — the nonce is only
-redeemable through `PUT /user`), `isOtpType`, `Channel` (`email` | `sms`),
-`normalizeIdentifier`,
-`findUserByEmail`, `findUserByPhone`, `PHONE_EMAIL_DOMAIN`
-(`phone.flares.local`), `syntheticPhoneEmail`, `createPhoneUser`,
-`createPasswordlessUser`, `issueOtp` (hashes token, stores in
-`one_time_token`, sends via mailer/SMS), `consumeOtp` (single-use, expiry via
-`OTP_EXPIRY_MINUTES`).
-Keywords: magic link, email OTP, SMS OTP, phone signup, token hash,
-synthetic email.
+### `src/gotrue/handlers/` (one class per route area)
+HTTP layer: parse request, enforce request-shaped validation, call services,
+shape the response. No DB access, no business rules. Each class takes
+`GotrueContainer` in its constructor.
+- `http.ts` — `clientIp(c)`, `pathParam(c, name)`, `readJson<T>(c)`
+  (malformed body → `{}`).
+- `signup.handler.ts` — POST /signup (email/phone/anonymous branching).
+- `token.handler.ts` — POST /token, all four grant types.
+- `user.handler.ts` — GET/PUT /user, GET /reauthenticate.
+- `otp.handler.ts` — POST /otp, /recover, /resend (anti-enumeration 200s).
+- `verify.handler.ts` — POST/GET /verify (GET: fragment redirect + error
+  fragment mapping).
+- `oauth.handler.ts` — GET /authorize, GET /callback.
+- `logout.handler.ts` — POST /logout (scope global/local/others, always 204).
+- `mfa.handler.ts` — /factors enrol/challenge/verify/unenrol.
+- `identity.handler.ts` — GET /user/identities/authorize, DELETE
+  /user/identities/:identityId.
+Keywords: handlers, HTTP parsing, request validation, response shaping.
 
-### `src/gotrue/oauth.ts` (~160 lines)
-Social login flow state, persisted in `oauth_flow` table (PKCE-style).
-Exports: `isSocialProvider`, `providerEnabled`, `startFlow`, `loadFlow`,
-`attachAuthCode`, `markConsumed`, `exchangeAuthCode`, `providerAuthorizeUrl`.
-Flow: `/authorize` creates row + redirects to provider → `/callback`
-attaches code → client exchanges via `/token?grant_type=pkce`.
-Apple's provider callback arrives as a cross-site POST (`form_post`);
-better-auth's own `/callback/apple` route handles it before redirecting into
-GoTrue's `/callback`.
-Keywords: social login, Apple, Google, GitHub, PKCE, flow state, auth code
-exchange.
+### `src/gotrue/services/` (business logic, `I*Service` interfaces)
+- `session.service.ts` (~330 lines) — `GotrueSession` wire shape,
+  `SessionService`: `issueSession`, `rotateSession` (refresh rotation with
+  reuse detection / family kill), `startSession`, `revokeSession`,
+  `revokeUserSessions` (logout scopes), `getSessionRow`, `elevateAal2`,
+  `signInEmailPassword`, `signInPhonePassword` (checks the credential
+  directly — the stored address is synthetic), `signInWithIdToken`,
+  `resolveFromHeaders`. Access tokens signed via better-auth jwks; claims
+  include `aal`, `session_id`, `amr`.
+- `otp.service.ts` (~200 lines) — `OTP_TYPES`, `OtpType` (also covers
+  `reauthentication`, deliberately outside `OTP_TYPES` so `/verify` and
+  `/resend` refuse it), `isOtpType`, `Channel`, `normalizeIdentifier`,
+  `OtpService`: `issueOtp` (hash-only storage, invalidates older tokens,
+  delivers via injected mailer/SMS thunks), `consumeOtp` (single-use,
+  timing-safe, expiry via `OTP_EXPIRY_MINUTES`).
+- `user.service.ts` (~330 lines) — `UserService`: `loadUser`, `userResponse`
+  (user + identities + factors), `findByEmail`/`findByPhone`,
+  `stampGotrueColumns` (the GoTrue-only columns better-auth marks
+  `input: false`), `mergeUserMetadata`, `parkEmailChange`/`parkPhoneChange`
+  (address switch waits for /verify), `setPassword` (recovery-safe, via
+  better-auth's hasher), `requireReauthentication` (nonce check; sessions
+  younger than 24h exempt), `signUpAnonymous`, `signUpEmail`,
+  `createPhoneUser`, `createPasswordlessUser`, `unlinkIdentity` (refuses to
+  strand the account).
+- `verification.service.ts` (~110 lines) — `VerificationService.verifyAndStart`:
+  consume token → confirm email/phone, apply parked email/phone change →
+  start + issue session. Shared by POST and GET /verify.
+- `oauth.service.ts` (~200 lines) — `isSocialProvider`, `OauthService`:
+  `providerEnabled`, `startFlow`, `loadFlow`, `attachAuthCode`,
+  `markConsumed`, `exchangeAuthCode` (PKCE verify + one-shot claim),
+  `providerAuthorizeUrl`, `linkAuthorizeUrl`. Flow: `/authorize` creates row
+  + redirects to provider → `/callback` attaches code → client exchanges via
+  `/token?grant_type=pkce`. Apple's provider callback arrives as a
+  cross-site POST (`form_post`); better-auth's own `/callback/apple` route
+  handles it before redirecting into GoTrue's `/callback`.
+- `mfa.service.ts` (~200 lines) — `GotrueFactor`, `toGotrueFactor`,
+  `MfaService`: `listFactors`, `enrollTotp` (secret + otpauth URI),
+  `loadFactor` (ownership baked in), `createChallenge`, `verifyChallenge`
+  (one-shot claim, marks factor verified), `deleteFactor`,
+  `requireAal2ForFactorChange`.
+- `ratelimit.service.ts` (~80 lines) — `RateLimitService`: GoTrue-surface
+  rate-limit policies (`limitEmailSend` 30/h, `limitVerify` 30/5min —
+  GoTrue's `GOTRUE_RATE_LIMIT_VERIFY` default,
+  `limitSmsSend` 10/h, `limitEmailChange` 5/h; identity + IP pairwise) over
+  the shared limiter in `src/lib/ratelimit.ts`.
+Keywords: services, business logic, session rotation, OTP, MFA, OAuth flow,
+rate-limit policy.
 
-### `src/gotrue/mfa.ts` (~150 lines)
-TOTP multi-factor. Exports: `GotrueFactor`, `toGotrueFactor`, `listFactors`,
-`enrollTotp` (secret + otpauth URI + QR), `loadFactor`, `createChallenge`,
-`verifyChallenge` (checks TOTP, marks factor verified, upgrades to `aal2`),
-`deleteFactor`. Tables: `mfa_factor`, `mfa_challenge`.
-Keywords: MFA, TOTP, factors, challenge, verify, aal2.
+### `src/gotrue/repositories/` (all drizzle/D1 access, `I*Repository` interfaces)
+One class per table/aggregate, constructor takes `Db`; no business logic.
+- `user.repository.ts` — `user` table: `findById`, `findByEmail` (lowercased),
+  `findByPhone` (E.164), `update`, `updateByPhone`. Exports `UserRow`,
+  `UserPatch`.
+- `session.repository.ts` — `session`: `findById`, `findByToken`,
+  `listByUser`, `setAal`, `delete`.
+- `refresh-token.repository.ts` — `refresh_token`: `insert`, `findByToken`,
+  `revokeBySession`, `claim` (conditional UPDATE, rotation concurrency).
+- `one-time-token.repository.ts` — `one_time_token`: `insert`, `findByHash`,
+  `invalidateActive`, `claim` (conditional UPDATE).
+- `mfa.repository.ts` — `mfa_factor` + `mfa_challenge`: factor CRUD,
+  `claimChallenge` (conditional UPDATE).
+- `oauth-flow.repository.ts` — `oauth_flow`: `insert`, `findById`,
+  `findByAuthCode`, `setAuthCode`, `markConsumed`, `claim` (conditional
+  UPDATE).
+- `account.repository.ts` — `account` reads only (`listByUser`); writes stay
+  with better-auth's internal adapter, which owns the table.
+Keywords: repositories, drizzle queries, D1 access, conditional claim.
 
-### `src/gotrue/user.ts` (~110 lines)
-DB row → GoTrue JSON mapping. Exports: `GotrueIdentity`, `GotrueUser`,
-`parseJson`, `toGotrueIdentity`, `toGotrueUser` (builds `app_metadata`,
-`user_metadata`, `identities`, confirmation timestamps).
-Keywords: user serialization, identities, app_metadata, user_metadata.
+### `src/gotrue/user.ts` (~120 lines)
+DB row → GoTrue JSON mapping (pure). Exports: `GotrueIdentity`, `GotrueUser`,
+`parseJson` (re-export from `src/lib/json.ts`), `PHONE_EMAIL_DOMAIN`
+(`phone.flares.local`), `syntheticPhoneEmail`, `publicEmail`,
+`toGotrueIdentity`, `toGotrueUser` (builds `app_metadata`, `user_metadata`,
+`identities`, confirmation timestamps).
+Keywords: user serialization, identities, synthetic email, app_metadata,
+user_metadata.
+
+### `src/gotrue/redirect.ts` (~40 lines)
+`resolveRedirect(env, requested)` — validates `redirect_to` by origin against
+`SITE_URL`/`GOTRUE_URL`/`ADDITIONAL_REDIRECT_URLS`, replacing (not rejecting)
+anything unlisted, like GoTrue. Keywords: redirect allow-list, open redirect.
 
 ### `src/gotrue/settings.ts` (~70 lines)
 Exports `Settings`, `buildSettings(env)` — payload for `GET /auth/v1/settings`
@@ -155,7 +222,9 @@ GoTrue error contract. Exports: `GotrueErrorBody`, `OauthErrorBody`,
 invalid_credentials, user_already_exists, over_request_rate_limit, …;
 OAuth-envelope variants `invalidGrant`, `unsupportedGrantType`,
 `invalidRequest` — the last emits GoTrue's literal `"invalid request"`),
-`errorResponse(c, err)`. supabase-js parses these shapes — do not improvise.
+`mapAuthError(err, {oauth?})` (better-auth APIError → GotrueError
+translation), `errorResponse(c, err)`. supabase-js parses these shapes — do
+not improvise.
 Keywords: error codes, error responses, AuthApiError.
 
 ## REST layer (`src/rest/`)
@@ -260,10 +329,22 @@ once per request), `setConfig`/`deleteConfig`/`listConfig` (secret values
 redacted in the listing). Reads/writes the `config` table.
 Keywords: runtime config, overrides, encryption, no-redeploy settings.
 
-### `src/lib/jwt.ts` (~45 lines)
+### `src/lib/jwt.ts` (~60 lines)
 `AccessTokenClaims` (incl. `aal`), `bearerFrom(header)`,
-`verifyAccessToken(auth, token)` — verifies against the jwks via jose with the
-signing algorithm pinned to `ES256`. Keywords: bearer token, JWT verification.
+`requireClaims(auth, header)` (bearer parse + verify, 401 on failure — the
+guard every authenticated handler uses), `verifyAccessToken(auth, token)` —
+verifies against the jwks via jose with the signing algorithm pinned to
+`ES256`. Keywords: bearer token, JWT verification.
+
+### `src/lib/json.ts` (~15 lines)
+`parseJson(value)` — JSON object column parser, `{}` on null/invalid. Single
+source of truth for `src/auth.ts` and `src/gotrue/user.ts`.
+Keywords: JSON parsing, metadata columns.
+
+### `src/lib/encoding.ts` (~25 lines)
+`base64UrlEncode(bytes)`, `randomToken()` (32B base64url — refresh tokens),
+`randomHexId()` (32B hex — OAuth flow ids / auth codes).
+Keywords: base64url, random tokens, encoding.
 
 ### `src/lib/totp.ts` (~135 lines)
 RFC 6238 TOTP from scratch (WebCrypto HMAC-SHA1). Exports: `generateSecret`,

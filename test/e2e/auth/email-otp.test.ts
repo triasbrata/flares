@@ -8,7 +8,7 @@
  */
 import { test } from "node:test";
 import {
-  client, check, sleep, latestCodeFor, latestMailBlockFor, LOG,
+  client, check, sleep, latestCodeFor, latestMailBlockFor, LOG, RUN_HEADERS,
 } from "../helpers.ts";
 
 test("email-otp", async (t) => {
@@ -69,7 +69,7 @@ test("email-otp", async (t) => {
   await check(t, "the email contains a verify link", Boolean(link), linkBlock?.slice(0, 200));
 
   if (link) {
-    const res = await fetch(link, { redirect: "manual" });
+    const res = await fetch(link, { redirect: "manual", headers: RUN_HEADERS });
     await check(t, "GET /verify redirects", res.status === 302, `status=${res.status}`);
     const location = res.headers.get("location") ?? "";
     const fragment = new URLSearchParams(location.split("#")[1] ?? "");
@@ -77,7 +77,7 @@ test("email-otp", async (t) => {
       Boolean(fragment.get("access_token") && fragment.get("refresh_token")), location);
     await check(t, "the fragment declares a bearer token", fragment.get("token_type") === "bearer");
 
-    const replayLink = await fetch(link, { redirect: "manual" });
+    const replayLink = await fetch(link, { redirect: "manual", headers: RUN_HEADERS });
     const replayFragment = new URLSearchParams(
       (replayLink.headers.get("location") ?? "").split("#")[1] ?? "",
     );
