@@ -263,6 +263,37 @@ export const rateLimit = sqliteTable("rate_limit", {
   windowStart: integer("windowStart").notNull(),
 });
 
+/**
+ * Row-level-security policies for the /rest/v1 surface. SQLite has no native
+ * RLS, so policies live here and are compiled into every REST query.
+ *
+ * Modeled on Postgres policies: `usingExpr` filters visible/affected rows
+ * (select/update/delete), `checkExpr` validates new rows (insert/update).
+ * Expressions are raw SQL over the table's columns plus `auth.uid()`,
+ * `auth.role()` and `auth.email()`, which are bound server-side from the
+ * verified JWT. Policies for the same table+operation combine with OR
+ * (permissive), exactly like Postgres. No policy for a role = deny.
+ *
+ * Developers insert rows via their own migrations / `wrangler d1 execute`;
+ * `service_role` bypasses policies entirely, mirroring Supabase.
+ */
+export const restPolicy = sqliteTable(
+  "rest_policy",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    /** Optional human label, like a Postgres policy name. */
+    name: text("name"),
+    tableName: text("tableName").notNull(),
+    /** select | insert | update | delete | all */
+    operation: text("operation").notNull(),
+    /** Comma-separated roles the policy applies to: anon, authenticated, or "*". */
+    roles: text("roles").notNull().default("authenticated"),
+    usingExpr: text("usingExpr"),
+    checkExpr: text("checkExpr"),
+  },
+  (t) => [index("rest_policy_table_idx").on(t.tableName)],
+);
+
 export const schema = {
   user,
   session,
@@ -275,4 +306,5 @@ export const schema = {
   mfaFactor,
   mfaChallenge,
   rateLimit,
+  restPolicy,
 };

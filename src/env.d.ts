@@ -17,6 +17,8 @@ export interface Env {
   /** Anon key clients send as `apikey`. Phase 1: presence-checked only. */
   ANON_KEY?: string;
   SERVICE_ROLE_KEY?: string;
+  /** Hard cap on rows one /rest/v1 GET may return (PostgREST max-rows). Default 1000. */
+  REST_MAX_ROWS?: string;
   /** When "true", signup returns a session immediately instead of requiring email confirmation. */
   MAILER_AUTOCONFIRM?: string;
   DISABLE_SIGNUP?: string;
