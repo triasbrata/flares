@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 
 export const BASE_URL = process.env.FLARES_URL ?? "http://localhost:8787";
 export const ANON = process.env.FLARES_ANON_KEY ?? "local-anon-key";
+export const SERVICE = process.env.FLARES_SERVICE_ROLE_KEY ?? "local-service-role-key";
 
 /** The dev server log the console mail/SMS backends print into. */
 export const LOG = process.env.FLARES_LOG ?? "/tmp/wd.log";
@@ -30,6 +31,14 @@ export function client(extraHeaders: Record<string, string> = {}): SupabaseClien
   return createClient(BASE_URL, ANON, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     global: { headers: { ...RUN_HEADERS, ...extraHeaders } },
+  });
+}
+
+/** Client holding the service-role key — bypasses RLS on /rest/v1. */
+export function serviceClient(): SupabaseClient {
+  return createClient(BASE_URL, SERVICE, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: { headers: { ...RUN_HEADERS } },
   });
 }
 

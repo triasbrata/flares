@@ -133,10 +133,22 @@ try {
     } catch {}
   }, 150);
 
-  // node expands the glob itself — no shell involved in this spawn.
-  const e2eExit = await run("node", ["--test", "--test-concurrency=1", "test/e2e/auth/*.test.ts"], {
-    env: { ...process.env, FLARES_URL: BASE_URL, FLARES_LOG: DEV_LOG },
-  });
+  // node expands the globs itself — no shell involved in this spawn. The
+  // rest suite provisions its fixture tables via `wrangler d1 execute`, so it
+  // gets the coverage server's config + state dir through the env.
+  const e2eExit = await run(
+    "node",
+    ["--test", "--test-concurrency=1", "test/e2e/auth/*.test.ts", "test/e2e/rest/*.test.ts"],
+    {
+      env: {
+        ...process.env,
+        FLARES_URL: BASE_URL,
+        FLARES_LOG: DEV_LOG,
+        FLARES_WRANGLER_CONFIG: CONFIG_PATH,
+        FLARES_D1_PERSIST: STATE_DIR,
+      },
+    },
+  );
   clearInterval(mirror);
 
   const raw = await (await fetch(`${BASE_URL}/__coverage__`)).json();

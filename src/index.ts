@@ -7,6 +7,8 @@ import { errorResponse } from "./gotrue/errors";
 import { requireApiKey } from "./lib/apikey";
 import { gotrue } from "./gotrue/routes";
 import { buildSettings } from "./gotrue/settings";
+import { restErrorResponse } from "./rest/errors";
+import { rest } from "./rest/routes";
 
 type Vars = { auth: Auth };
 
@@ -55,7 +57,14 @@ app.use(
   ]),
 );
 
-app.onError((err, c) => errorResponse(c, err));
+// Hono runs the app-level error handler for sub-routers too (a sub-app's own
+// onError is bypassed when mounted with .route()), so the envelope is picked
+// by path: PostgREST body under /rest/v1, GoTrue body everywhere else.
+app.onError((err, c) => {
+  const path = new URL(c.req.url).pathname;
+  if (path.startsWith("/rest/v1")) return restErrorResponse(c, err);
+  return errorResponse(c, err);
+});
 
 app.get("/health", (c) => c.json({ status: "ok" }));
 
@@ -64,6 +73,11 @@ app.get(`${BASE_PATH}/health`, (c) =>
 );
 
 app.get(`${BASE_PATH}/settings`, (c) => c.json(buildSettings(c.env)));
+
+// PostgREST-shaped data endpoints (supabase-js `.from()`), RLS-enforced.
+// The router does its own key/JWT gating and emits PostgREST error bodies,
+// so it sits outside the GoTrue apikey middleware above.
+app.route("/rest/v1", rest);
 
 // GoTrue-shaped endpoints. Registered before the better-auth fallback so they
 // take precedence on any overlapping path.

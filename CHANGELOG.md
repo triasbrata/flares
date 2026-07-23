@@ -11,6 +11,38 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 ## [Unreleased]
 
 ### Added
+- PostgREST-compatible data REST surface at `/rest/v1/:table`
+  (`src/rest/`): `supabase-js .from()` works unmodified against any table
+  created by the developer's own D1 migrations (tables discovered at
+  runtime via PRAGMA introspection; Flares-internal tables stay hidden —
+  PGRST205). Supports vertical filtering with aliases, one-level resource
+  embeds in both directions (FK-discovered, correlated JSON subqueries),
+  filters `eq,neq,gt,gte,lt,lte,like,ilike,is,in` with `not.` and
+  `or=`/`and=` logic trees, `order`, `limit`/`offset`,
+  `Prefer: count=exact` + `Content-Range`, `.single()`/`.maybeSingle()`
+  (406 PGRST116), bulk insert, upsert (`Prefer: resolution=*` +
+  `on_conflict`), update, delete, `Prefer: return=representation`, and
+  PostgREST error envelopes (`{code, details, hint, message}` with
+  PGRST/SQLSTATE codes). `/rpc/*` answers PGRST202 (no SQL functions on
+  D1). New env var `REST_MAX_ROWS` caps rows per GET (default 1000).
+  (2026-07-23)
+- Emulated row-level security for `/rest/v1`: policies live in the new
+  `rest_policy` table (migration `0006`) as SQL USING/CHECK expressions
+  over the table's columns plus `auth.uid()`/`auth.role()`/`auth.email()`,
+  bound server-side from the verified JWT. Postgres semantics: no policy =
+  deny, multiple policies OR together, WITH CHECK falls back to USING,
+  `service_role` bypasses RLS, anon/authenticated/custom roles resolved
+  from the static keys or the access token's `role` claim. Writes that
+  violate WITH CHECK are rejected with `42501` before anything is written.
+  (2026-07-23)
+- e2e: `test/e2e/rest/rest.test.ts` — 37 checks covering CRUD, RLS per
+  role, filters, pagination, count, embeds (including RLS inside embeds),
+  upsert, and error shapes; fixtures provisioned through
+  `wrangler d1 execute` like real developer migrations. `helpers.ts` gains
+  `SERVICE`/`serviceClient()`. The coverage harness runs the rest suite too
+  (it exports `FLARES_WRANGLER_CONFIG`/`FLARES_D1_PERSIST` so the fixtures
+  land in its isolated D1 state) — without it the new `src/rest/` lines sat
+  uncovered and dragged total line coverage to 56%. (2026-07-23)
 - Sign in with Apple: `apple` joins `SOCIAL_PROVIDERS` — web OAuth flow
   (`signInWithOAuth({provider: "apple"})`, Apple's `form_post` callback is
   handled by better-auth's `/auth/v1/callback/apple`) and native sign-in

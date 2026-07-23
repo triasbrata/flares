@@ -4,7 +4,7 @@ import type { Env } from "../env";
 import { errors } from "../gotrue/errors";
 
 /** Compares without leaking length or position through timing. */
-function safeEqual(a: string, b: string): boolean {
+export function safeEqual(a: string, b: string): boolean {
   const encoder = new TextEncoder();
   const left = encoder.encode(a);
   const right = encoder.encode(b);

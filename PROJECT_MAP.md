@@ -1,7 +1,8 @@
 # PROJECT_MAP.md — Flares source map
 
 Flares: single-project Supabase replacement on Cloudflare Workers (one
-deployed service = one project). Current surface: GoTrue-compatible auth.
+deployed service = one project). Current surface: GoTrue-compatible auth +
+PostgREST-compatible data REST (`/rest/v1`) with emulated RLS.
 
 Retrieval-oriented map of the codebase. One section per file: purpose, key
 exports, and the concepts/keywords it owns. Keep in sync with every change
@@ -14,12 +15,15 @@ Stack: Cloudflare Workers · Hono 4 · better-auth 1.6 · drizzle-orm (D1/SQLite
 
 ## Entry & core
 
-### `src/index.ts` (~80 lines)
+### `src/index.ts` (~95 lines)
 Worker entry. Hono app wiring: CORS middleware (from `ALLOWED_ORIGINS`),
 per-request `createAuth`/`createDb` injection into context vars, API-key gate
-(`requireApiKey`) over `/auth/v1/*`, then mounts the `gotrue` router at
-`BASE_PATH`. Also serves `GET /health`, `GET /auth/v1/health`,
-`GET /auth/v1/settings`. Default export = Worker fetch handler.
+(`requireApiKey`) over `/auth/v1/*`, mounts the `rest` router at `/rest/v1`
+and the `gotrue` router at `BASE_PATH`. `app.onError` picks the error
+envelope by path: PostgREST body under `/rest/v1`, GoTrue body elsewhere
+(Hono ignores a sub-app's own onError once mounted with `.route()`). Also
+serves `GET /health`, `GET /auth/v1/health`, `GET /auth/v1/settings`.
+Default export = Worker fetch handler.
 Keywords: entrypoint, middleware, CORS, apikey gate, route mounting.
 
 ### `src/auth.ts` (~175 lines)
@@ -44,7 +48,8 @@ Bindings: `DB` (D1), `EMAIL?` (send_email). Secrets: `BETTER_AUTH_SECRET`,
 `MAILER_AUTOCONFIRM`, `DISABLE_SIGNUP`, `ENABLE_ANONYMOUS`, `ENABLE_PHONE`,
 `MAILER_BACKEND`, `MAILER_FROM`, `MAILER_FROM_NAME`, `SITE_URL`,
 `ADDITIONAL_REDIRECT_URLS`, `OTP_EXPIRY_MINUTES`, `SMS_BACKEND`,
-`SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION` (secure password change).
+`SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION` (secure password change),
+`REST_MAX_ROWS` (cap on rows per `/rest/v1` GET, default 1000).
 Keywords: environment variables, bindings, configuration.
 
 ## GoTrue layer (`src/gotrue/`)
@@ -148,12 +153,80 @@ OAuth-envelope variants `invalidGrant`, `unsupportedGrantType`,
 `errorResponse(c, err)`. supabase-js parses these shapes — do not improvise.
 Keywords: error codes, error responses, AuthApiError.
 
+## REST layer (`src/rest/`)
+
+PostgREST-compatible data surface: `supabase-js .from()` works against
+`/rest/v1/:table` on any table the developer creates with their own D1
+migrations. RLS is emulated (SQLite has none): policies live in the
+`rest_policy` table and are compiled into every query; `service_role`
+bypasses them, no policy = deny.
+
+### `src/rest/routes.ts` (~330 lines)
+Exports the `rest` Hono router. Routes: `GET/HEAD /:table` (select,
+filters, order, limit/offset, `Prefer: count=exact` → `Content-Range`,
+`Accept: vnd.pgrst.object+json` → single object or 406 PGRST116),
+`POST /:table` (insert/bulk/upsert via `Prefer: resolution=*` +
+`on_conflict`), `PATCH /:table`, `DELETE /:table`, `ALL /rpc/:fn`
+(always PGRST202 — no SQL functions on D1). Middleware resolves
+`RestAuthContext` per request. WITH CHECK is evaluated before writes
+(per candidate row on insert; violating-row count query on update).
+Keywords: PostgREST routes, from(), select, insert, upsert, update, delete,
+single, count, Content-Range, Prefer.
+
+### `src/rest/parser.ts` (~290 lines)
+PostgREST query-string grammar (the subset postgrest-js emits):
+`select=` with aliases + one-level embeds, filters
+(`eq,neq,gt,gte,lt,lte,like,ilike,is,in` + `not.` prefix), `or=`/`and=`
+logic trees (nestable), `order=` (asc/desc, nullsfirst/nullslast),
+`limit`, `offset`, `on_conflict`. Unsupported grammar (casts, deep embeds)
+fails with PGRST100. Exports: `parseQuery`, `parseSelect`, types
+(`ParsedQuery`, `Cond`, `SelectItem`, …).
+Keywords: query grammar, filters, logic trees, vertical filtering.
+
+### `src/rest/sql.ts` (~250 lines)
+SQL generation. Identifiers validated against the introspected catalog,
+values always bound — nothing user-controlled is concatenated. Exports:
+`condToSql`, `filtersToSql`, `whereClause`, `selectList`, `embedToSql`
+(one-level embeds as correlated JSON subqueries: to-one via parent FK →
+`json_object`, to-many via child FK → `json_group_array`; embedded table's
+own select RLS applies inside), `orderClause`, `buildInsert` (bulk +
+`ON CONFLICT` upsert), `buildUpdate`, `buildDelete`, `assertColumn`.
+Keywords: SQL builder, embeds, resource embedding, upsert, RETURNING.
+
+### `src/rest/rls.ts` (~230 lines)
+Emulated row-level security. Exports: `resolveRestAuth` (role resolution:
+static key → `anon`/`service_role`, verified JWT → its `role` claim),
+`RestAuthContext`, `policiesFor`, `usingFragment` (OR of applicable USING
+exprs; `0=1` when none — deny by default), `checkFragment` (WITH CHECK with
+candidate-row overlay; falls back to USING like Postgres), `checkPolicies`,
+`compileExpr` (`auth.uid()`/`auth.role()`/`auth.email()` become bound
+params; `auth.jwt()` is rejected), `bindable`.
+Keywords: RLS, policies, USING, WITH CHECK, auth.uid, role resolution,
+service_role bypass.
+
+### `src/rest/introspect.ts` (~100 lines)
+Runtime schema cache. Exports: `tableInfo(db, name)` (PRAGMA `table_info` +
+`foreign_key_list` → columns, pk, FKs), `isExposable`, `TableInfo`.
+Internal tables (everything in drizzle `schema`, `d1_migrations`,
+`sqlite_*`, `_cf_*`) are never exposed — hidden and nonexistent tables both
+read as PGRST205. Keywords: introspection, PRAGMA, schema cache, table
+discovery, hidden tables.
+
+### `src/rest/errors.ts` (~100 lines)
+PostgREST error contract: `RestError` (`{code, details, hint, message}`),
+`restErrors` catalog (PGRST100 parse, PGRST102 body, PGRST116 singularity,
+PGRST200 relationship, PGRST202 function, PGRST205 table, PGRST301 jwt,
+42703 column, 42501 RLS violation), `restErrorResponse`. postgrest-js
+parses these — distinct from the GoTrue envelope.
+Keywords: PostgREST errors, PGRST codes, SQLSTATE.
+
 ## Lib (`src/lib/`)
 
 ### `src/lib/apikey.ts` (~70 lines)
 `requireApiKey(exempt)` middleware — requires `apikey` header (or query) to
 equal `ANON_KEY` or `SERVICE_ROLE_KEY`; exempt list for public paths
-(jwks, callbacks, health). Keywords: apikey, anon key, service role.
+(jwks, callbacks, health). Also exports `safeEqual` (constant-time compare,
+reused by the REST role resolver). Keywords: apikey, anon key, service role.
 
 ### `src/lib/jwt.ts` (~40 lines)
 `AccessTokenClaims`, `bearerFrom(header)`, `verifyAccessToken(auth, token)` —
@@ -198,13 +271,15 @@ Drizzle schema — single source of truth. Tables:
 | `mfa_factor` | TOTP factors |
 | `mfa_challenge` | MFA challenges |
 | `rate_limit` | fixed-window rate limit counters |
+| `rest_policy` | RLS policies for `/rest/v1` (table, operation, roles, USING/CHECK SQL) |
 
 Also exports combined `schema` object for drizzle.
 Keywords: database schema, tables, columns, D1, SQLite.
 
 ### `migrations/`
 Generated D1 migrations, applied in order: `0000_init`, `0001_otp`,
-`0002_gaps`, `0003_oauth`, `0004_phone`, `0005_mfa`. `meta/` = drizzle-kit
+`0002_gaps`, `0003_oauth`, `0004_phone`, `0005_mfa`,
+`0006_short_naoko` (rest_policy). `meta/` = drizzle-kit
 journal/snapshots. Never edit applied migrations — add new ones via
 `pnpm db:generate`. Keywords: migrations, drizzle-kit.
 
@@ -214,8 +289,8 @@ journal/snapshots. Never edit applied migrations — add new ones via
 The only test suite — 164 checks driving the server through real
 `supabase-js` (wire compatibility is the point). Reads OTP codes from the
 `wrangler dev` log tail. Run: `pnpm dev` + `pnpm test:e2e` (which is
-`node --test --test-concurrency=1 "test/e2e/auth/*.test.ts"`; one suite:
-`node --test test/e2e/auth/<name>.test.ts`). Concurrency is pinned to 1 —
+`node --test --test-concurrency=1 "test/e2e/auth/*.test.ts" "test/e2e/rest/*.test.ts"`;
+one suite: `node --test test/e2e/<area>/<name>.test.ts`). Concurrency is pinned to 1 —
 suite files run as separate processes and would otherwise hit local D1
 concurrently.
 
@@ -241,6 +316,14 @@ concurrently.
   `redirects` (redirect_to allowlist), `pkce`, `identities`,
   `signout-scopes`, `phone` (incl. phone change + SMS reauthentication),
   `mfa-totp`.
+- `rest/rest.test.ts` — the `/rest/v1` suite: CRUD via `.from()`, RLS per
+  role (anon deny, own-rows policies, service_role bypass, 42501 on
+  spoofed writes), filters/order/pagination, count+head, single/maybeSingle,
+  one-level embeds (both directions, RLS inside embeds), upsert, error
+  shapes, hidden internal tables. `rest/fixtures.sql` provisions the
+  userland tables + policies via `wrangler d1 execute --local` at suite
+  start — the developer-migration path, not a server back door. `helpers.ts`
+  additionally exports `SERVICE` + `serviceClient()`.
 
 Keywords: e2e tests, supabase-js client, wire compatibility.
 
@@ -262,8 +345,11 @@ liveness, CI secrets.
 ### `scripts/coverage/` (`config.mjs`, `instrument.mjs`, `run.mjs`)
 Self-contained line-coverage harness: istanbul-instruments TS sources into
 `.cov-build/`, serves them from own `wrangler dev` on port 8901 with isolated
-D1 state (`.wrangler/cov-state`), runs e2e against it, drains counters over
-HTTP into `coverage/`. Exists because workerd exposes no V8 coverage hook.
+D1 state (`.wrangler/cov-state`), runs the full e2e suite (auth + rest globs)
+against it, drains counters over HTTP into `coverage/`. Exports
+`FLARES_WRANGLER_CONFIG` + `FLARES_D1_PERSIST` so the rest suite's
+`wrangler d1 execute` fixtures target the coverage server's state, not the
+default dev state. Exists because workerd exposes no V8 coverage hook.
 Keywords: coverage, istanbul, instrumentation.
 
 ### `.github/workflows/`
