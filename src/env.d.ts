@@ -59,4 +59,15 @@ export interface Env {
   GOOGLE_CLIENT_SECRET?: string;
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
+  /**
+   * Comma-separated: first is the Services ID for the web flow, every id
+   * (app bundle ids included) is accepted as ID-token audience for native
+   * Sign in with Apple.
+   */
+  APPLE_CLIENT_ID?: string;
+  /**
+   * The pre-generated ES256 client-secret JWT (Apple caps validity at 6
+   * months), as in GOTRUE_EXTERNAL_APPLE_SECRET — not the raw .p8 key.
+   */
+  APPLE_CLIENT_SECRET?: string;
 }

@@ -54,6 +54,8 @@ jobs:
             echo "GOOGLE_CLIENT_SECRET=test-google-client-secret"
             echo "GITHUB_CLIENT_ID=test-github-client-id"
             echo "GITHUB_CLIENT_SECRET=test-github-client-secret"
+            echo "APPLE_CLIENT_ID=test-apple-client-id"
+            echo "APPLE_CLIENT_SECRET=test-apple-client-secret"
           } > .dev.vars
 
       - run: pnpm db:migrate:local
@@ -100,6 +102,8 @@ jobs:
             echo "GOOGLE_CLIENT_SECRET=test-google-client-secret"
             echo "GITHUB_CLIENT_ID=test-github-client-id"
             echo "GITHUB_CLIENT_SECRET=test-github-client-secret"
+            echo "APPLE_CLIENT_ID=test-apple-client-id"
+            echo "APPLE_CLIENT_SECRET=test-apple-client-secret"
           } > .dev.vars
 
       # Self-contained: brings up its own instrumented worker on :8901.
