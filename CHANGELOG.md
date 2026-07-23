@@ -39,7 +39,10 @@ Every code change must add an entry under `[Unreleased]` in the same commit
   role, filters, pagination, count, embeds (including RLS inside embeds),
   upsert, and error shapes; fixtures provisioned through
   `wrangler d1 execute` like real developer migrations. `helpers.ts` gains
-  `SERVICE`/`serviceClient()`. (2026-07-23)
+  `SERVICE`/`serviceClient()`. The coverage harness runs the rest suite too
+  (it exports `FLARES_WRANGLER_CONFIG`/`FLARES_D1_PERSIST` so the fixtures
+  land in its isolated D1 state) — without it the new `src/rest/` lines sat
+  uncovered and dragged total line coverage to 56%. (2026-07-23)
 - Sign in with Apple: `apple` joins `SOCIAL_PROVIDERS` — web OAuth flow
   (`signInWithOAuth({provider: "apple"})`, Apple's `form_post` callback is
   handled by better-auth's `/auth/v1/callback/apple`) and native sign-in

@@ -11,8 +11,16 @@ import { test } from "node:test";
 import { client, serviceClient, check } from "../helpers.ts";
 
 function applyFixtures(): void {
+  // The coverage harness serves an instrumented worker from its own wrangler
+  // config and isolated D1 state; it exports both so the fixtures land in the
+  // database the server under test actually reads.
+  const config = process.env.FLARES_WRANGLER_CONFIG;
+  const persist = process.env.FLARES_D1_PERSIST;
+  const extra = [config && `-c ${config}`, persist && `--persist-to ${persist}`]
+    .filter(Boolean)
+    .join(" ");
   execSync(
-    "pnpm exec wrangler d1 execute flares-auth --local --file=test/e2e/rest/fixtures.sql",
+    `pnpm exec wrangler d1 execute flares-auth --local --file=test/e2e/rest/fixtures.sql ${extra}`,
     { stdio: "pipe" },
   );
 }

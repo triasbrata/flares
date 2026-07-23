@@ -345,8 +345,11 @@ liveness, CI secrets.
 ### `scripts/coverage/` (`config.mjs`, `instrument.mjs`, `run.mjs`)
 Self-contained line-coverage harness: istanbul-instruments TS sources into
 `.cov-build/`, serves them from own `wrangler dev` on port 8901 with isolated
-D1 state (`.wrangler/cov-state`), runs e2e against it, drains counters over
-HTTP into `coverage/`. Exists because workerd exposes no V8 coverage hook.
+D1 state (`.wrangler/cov-state`), runs the full e2e suite (auth + rest globs)
+against it, drains counters over HTTP into `coverage/`. Exports
+`FLARES_WRANGLER_CONFIG` + `FLARES_D1_PERSIST` so the rest suite's
+`wrangler d1 execute` fixtures target the coverage server's state, not the
+default dev state. Exists because workerd exposes no V8 coverage hook.
 Keywords: coverage, istanbul, instrumentation.
 
 ### `.github/workflows/`
