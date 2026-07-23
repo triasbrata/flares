@@ -1,7 +1,8 @@
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 
-import { BASE_PATH, createDb, type Auth, type Db } from "../auth";
+import { BASE_PATH, createAuth, createDb, type Auth, type Db } from "../auth";
+import { resolveConfig } from "../lib/config";
 import type { Env } from "../env";
 import {
   account as accountTable,
@@ -50,7 +51,7 @@ import {
 } from "./session";
 import { publicEmail, toGotrueUser, parseJson } from "./user";
 
-type Vars = { auth: Auth; db: Db };
+type Vars = { auth: Auth; db: Db; cfg: Env };
 
 /**
  * better-auth throws `APIError` with its own code vocabulary. Translate the
@@ -230,6 +231,27 @@ async function requireClaims(auth: Auth, header: string | undefined) {
 }
 
 /**
+ * Guards factor management (enrol/unenrol). Once a user has a verified factor,
+ * changing their factors requires an aal2 session — a stolen aal1 token must
+ * not be able to strip a victim's second factor. A user with no verified
+ * factor yet cannot have stepped up, so enrolling their first is allowed at
+ * aal1. Mirrors GoTrue's SECURITY_ENFORCE_AAL policy for factor endpoints.
+ */
+async function requireAal2ForFactorChange(
+  db: Db,
+  claims: AccessTokenClaims,
+): Promise<void> {
+  const factors = await listFactors(db, claims.sub);
+  const hasVerified = factors.some((f) => f.status === "verified");
+  if (hasVerified && claims.aal !== "aal2") {
+    throw errors.forbidden(
+      "insufficient_aal",
+      "AAL2 session required to manage factors",
+    );
+  }
+}
+
+/**
  * GoTrue's default is 30 emails per hour. Limiting per address stops one
  * account being mail-bombed; limiting per client address stops one caller
  * spraying many addresses. Both must pass.
@@ -241,6 +263,33 @@ async function limitEmailSend(db: Db, c: { req: { header(name: string): string |
   const message = "For security purposes, you can only request this after some time.";
   await enforceRateLimit(db, `email:addr:${address.toLowerCase()}`, EMAIL_RULE, message);
   await enforceRateLimit(db, `email:ip:${clientIp}`, EMAIL_RULE, message);
+}
+
+/**
+ * Credential-verification limit: password sign-in, OTP/token verification and
+ * MFA code checks. Bounds online brute force (guessing a password, a 6-digit
+ * OTP, or a TOTP code) without blocking a user who simply mistypes a few times.
+ */
+const VERIFY_RULE = { windowSeconds: 300, max: 10 } as const;
+
+function clientIp(c: { req: { header(name: string): string | undefined } }): string {
+  return c.req.header("cf-connecting-ip") ?? "unknown";
+}
+
+/**
+ * Throttles a verification attempt on both the target identity and the caller
+ * IP, so neither one account nor one source can be hammered. `scope` keeps the
+ * counters for different attempt kinds (signin/otp/mfa) from colliding.
+ */
+async function limitVerify(
+  db: Db,
+  c: { req: { header(name: string): string | undefined } },
+  scope: string,
+  identity: string,
+): Promise<void> {
+  const message = "For security purposes, you can only request this after some time.";
+  await enforceRateLimit(db, `${scope}:id:${identity.toLowerCase()}`, VERIFY_RULE, message);
+  await enforceRateLimit(db, `${scope}:ip:${clientIp(c)}`, VERIFY_RULE, message);
 }
 
 /** SMS costs money per message, so the ceiling is lower than for email. */
@@ -332,7 +381,15 @@ function resolveRedirect(env: Env, requested: string | undefined): string {
 export const gotrue = new Hono<{ Bindings: Env; Variables: Vars }>();
 
 gotrue.use("*", async (c, next) => {
-  c.set("db", createDb(c.env));
+  const db = createDb(c.env);
+  // Effective config: deployment env with `config` overrides applied. Handlers
+  // read c.var.cfg (never c.env) so a panel change takes effect without a
+  // redeploy. The app-level middleware in src/index.ts resolves this once for
+  // the whole /auth/v1 surface; reuse it, resolving only if mounted alone.
+  const cfg = c.get("cfg") ?? (await resolveConfig(c.env, db));
+  c.set("db", db);
+  c.set("cfg", cfg);
+  c.set("auth", c.get("auth") ?? createAuth(cfg));
   await next();
 });
 
@@ -352,14 +409,14 @@ gotrue.post("/signup", async (c) => {
     data?: Record<string, unknown>;
   }>().catch(() => ({}) as Record<string, never>);
 
-  if (c.env.DISABLE_SIGNUP === "true") {
+  if (c.var.cfg.DISABLE_SIGNUP === "true") {
     throw errors.unprocessable("signup_disabled", "Signups not allowed for this instance");
   }
 
   // auth-js has no dedicated anonymous endpoint: `signInAnonymously()` posts
   // to /signup with neither an email nor a phone, and the server infers it.
   if (!body.email && !body.phone) {
-    if (c.env.ENABLE_ANONYMOUS !== "true") {
+    if (c.var.cfg.ENABLE_ANONYMOUS !== "true") {
       throw errors.unprocessable("anonymous_provider_disabled", "Anonymous sign-ins are disabled");
     }
 
@@ -371,7 +428,7 @@ gotrue.post("/signup", async (c) => {
     }
     if (!anon?.token) throw errors.internal("Failed to create anonymous user");
 
-    await stampGotrueColumns(db, c.env, anon.user.id, {
+    await stampGotrueColumns(db, c.var.cfg, anon.user.id, {
       metadata: body.data ?? {},
       provider: "anonymous",
       signedIn: true,
@@ -380,11 +437,11 @@ gotrue.post("/signup", async (c) => {
       skipEmailConfirm: true,
     });
 
-    return c.json(await issueSession(auth, db, c.env, anon.token));
+    return c.json(await issueSession(auth, db, c.var.cfg, anon.token));
   }
 
   if (body.phone) {
-    if (c.env.ENABLE_PHONE !== "true") {
+    if (c.var.cfg.ENABLE_PHONE !== "true") {
       throw errors.unprocessable("phone_provider_disabled", "Phone signups are not enabled");
     }
     if (!isValidPhone(body.phone)) {
@@ -409,7 +466,7 @@ gotrue.post("/signup", async (c) => {
 
     // A number is not confirmed until a code sent to it comes back, so the
     // response carries the user but no session.
-    await issueOtp(db, c.env, {
+    await issueOtp(db, c.var.cfg, {
       userId: createdPhone.id,
       identifier: phone,
       type: "signup",
@@ -430,7 +487,7 @@ gotrue.post("/signup", async (c) => {
     throw mapAuthError(err);
   }
 
-  await stampGotrueColumns(db, c.env, result.user.id, {
+  await stampGotrueColumns(db, c.var.cfg, result.user.id, {
     metadata: body.data ?? {},
     provider: "email",
     signedIn: Boolean(result.token),
@@ -442,7 +499,7 @@ gotrue.post("/signup", async (c) => {
     return c.json(await userResponse(db, result.user.id));
   }
 
-  return c.json(await issueSession(auth, db, c.env, result.token));
+  return c.json(await issueSession(auth, db, c.var.cfg, result.token));
 });
 
 /**
@@ -462,9 +519,10 @@ gotrue.post("/token", async (c) => {
     if (!body.password) throw errors.invalidGrant("Invalid login credentials");
 
     if (body.phone) {
-      if (c.env.ENABLE_PHONE !== "true") {
+      if (c.var.cfg.ENABLE_PHONE !== "true") {
         throw errors.invalidGrant("Invalid login credentials");
       }
+      await limitVerify(db, c, "signin", normalizePhone(body.phone));
       const sessionToken = await signInWithPhone(auth, db, {
         phone: body.phone,
         password: body.password,
@@ -473,10 +531,12 @@ gotrue.post("/token", async (c) => {
         .update(userTable)
         .set({ lastSignInAt: new Date() })
         .where(eq(userTable.phone, normalizePhone(body.phone)));
-      return c.json(await issueSession(auth, db, c.env, sessionToken));
+      return c.json(await issueSession(auth, db, c.var.cfg, sessionToken));
     }
 
     if (!body.email) throw errors.invalidGrant("Invalid login credentials");
+
+    await limitVerify(db, c, "signin", body.email);
 
     let result: Awaited<ReturnType<typeof auth.api.signInEmail>>;
     try {
@@ -493,7 +553,7 @@ gotrue.post("/token", async (c) => {
       .set({ lastSignInAt: new Date() })
       .where(eq(userTable.id, result.user.id));
 
-    return c.json(await issueSession(auth, db, c.env, result.token));
+    return c.json(await issueSession(auth, db, c.var.cfg, result.token));
   }
 
   if (grantType === "pkce") {
@@ -508,14 +568,14 @@ gotrue.post("/token", async (c) => {
     });
     if (!sessionRow) throw errors.invalidGrant("invalid flow state, no valid flow state found");
 
-    return c.json(await issueSession(auth, db, c.env, sessionRow.token));
+    return c.json(await issueSession(auth, db, c.var.cfg, sessionRow.token));
   }
 
   if (grantType === "refresh_token") {
     if (!body.refresh_token) {
       throw errors.invalidGrant("Invalid Refresh Token: Refresh Token Not Found");
     }
-    return c.json(await rotateSession(auth, db, c.env, body.refresh_token));
+    return c.json(await rotateSession(auth, db, c.var.cfg, body.refresh_token));
   }
 
   // grant_type=id_token — `signInWithIdToken()`: a native SDK (Google One
@@ -534,7 +594,7 @@ gotrue.post("/token", async (c) => {
         `Custom OIDC provider "${provider}" not allowed`,
       );
     }
-    if (!providerEnabled(c.env, provider)) {
+    if (!providerEnabled(c.var.cfg, provider)) {
       throw errors.badRequest("provider_disabled", `Provider (${provider}) is not enabled`);
     }
 
@@ -579,7 +639,7 @@ gotrue.post("/token", async (c) => {
       })
       .where(eq(userTable.id, result.user.id));
 
-    return c.json(await issueSession(auth, db, c.env, result.token));
+    return c.json(await issueSession(auth, db, c.var.cfg, result.token));
   }
 
   throw errors.unsupportedGrantType(`unsupported grant type: ${grantType ?? ""}`);
@@ -607,8 +667,8 @@ gotrue.put("/user", async (c) => {
   const current = await loadUser(db, claims.sub);
 
   if (body.password) {
-    await requireReauthentication(db, c.env, claims, current, body.nonce);
-    await setPassword(auth, c.env, claims.sub, body.password);
+    await requireReauthentication(db, c.var.cfg, claims, current, body.nonce);
+    await setPassword(auth, c.var.cfg, claims.sub, body.password);
   }
 
   if (body.email && body.email.toLowerCase() !== current.email.toLowerCase()) {
@@ -633,7 +693,7 @@ gotrue.put("/user", async (c) => {
       .set({ emailChange: nextEmail, updatedAt: new Date() })
       .where(eq(userTable.id, claims.sub));
 
-    await issueOtp(db, c.env, {
+    await issueOtp(db, c.var.cfg, {
       userId: claims.sub,
       identifier: nextEmail,
       type: "email_change",
@@ -641,7 +701,7 @@ gotrue.put("/user", async (c) => {
   }
 
   if (body.phone && normalizePhone(body.phone) !== (current.phone ?? "")) {
-    if (c.env.ENABLE_PHONE !== "true") {
+    if (c.var.cfg.ENABLE_PHONE !== "true") {
       throw errors.unprocessable("phone_provider_disabled", "Phone sign-ins are not enabled");
     }
     if (!isValidPhone(body.phone)) {
@@ -662,7 +722,7 @@ gotrue.put("/user", async (c) => {
       .set({ phoneChange: nextPhone, updatedAt: new Date() })
       .where(eq(userTable.id, claims.sub));
 
-    await issueOtp(db, c.env, {
+    await issueOtp(db, c.var.cfg, {
       userId: claims.sub,
       identifier: nextPhone,
       type: "phone_change",
@@ -706,7 +766,7 @@ gotrue.get("/reauthenticate", async (c) => {
       throw errors.unprocessable("email_not_confirmed", "Please verify your email first.");
     }
     await limitEmailSend(db, c, email);
-    await issueOtp(db, c.env, {
+    await issueOtp(db, c.var.cfg, {
       userId: current.id,
       identifier: email,
       type: "reauthentication",
@@ -718,7 +778,7 @@ gotrue.get("/reauthenticate", async (c) => {
     throw errors.unprocessable("phone_not_confirmed", "Please verify your phone first.");
   }
   await limitSmsSend(db, c, phone);
-  await issueOtp(db, c.env, {
+  await issueOtp(db, c.var.cfg, {
     userId: current.id,
     identifier: phone,
     type: "reauthentication",
@@ -748,7 +808,7 @@ gotrue.post("/otp", async (c) => {
     .catch(() => ({}) as Record<string, never>);
 
   if (body.phone) {
-    if (c.env.ENABLE_PHONE !== "true") {
+    if (c.var.cfg.ENABLE_PHONE !== "true") {
       throw errors.unprocessable("phone_provider_disabled", "Phone sign-ins are not enabled");
     }
     if (!isValidPhone(body.phone)) {
@@ -760,7 +820,7 @@ gotrue.post("/otp", async (c) => {
 
     const known = await findUserByPhone(db, phone);
     if (!known && body.create_user === false) return c.json({});
-    if (!known && c.env.DISABLE_SIGNUP === "true") return c.json({});
+    if (!known && c.var.cfg.DISABLE_SIGNUP === "true") return c.json({});
 
     const target = known ?? (await createPhoneUser(auth, db, { phone }));
     if (body.data) {
@@ -771,7 +831,7 @@ gotrue.post("/otp", async (c) => {
         .where(eq(userTable.id, target.id));
     }
 
-    await issueOtp(db, c.env, {
+    await issueOtp(db, c.var.cfg, {
       userId: target.id,
       identifier: phone,
       type: known ? "sms" : "signup",
@@ -791,7 +851,7 @@ gotrue.post("/otp", async (c) => {
   const shouldCreate = body.create_user !== false;
 
   if (!existing && !shouldCreate) return c.json({});
-  if (c.env.DISABLE_SIGNUP === "true" && !existing) return c.json({});
+  if (c.var.cfg.DISABLE_SIGNUP === "true" && !existing) return c.json({});
 
   let userId: string;
   let type: OtpType;
@@ -812,11 +872,11 @@ gotrue.post("/otp", async (c) => {
       .where(eq(userTable.id, userId));
   }
 
-  await issueOtp(db, c.env, {
+  await issueOtp(db, c.var.cfg, {
     userId,
     identifier: email,
     type,
-    redirectTo: resolveRedirect(c.env, body.redirect_to),
+    redirectTo: resolveRedirect(c.var.cfg, body.redirect_to),
   });
   return c.json({});
 });
@@ -834,11 +894,11 @@ gotrue.post("/recover", async (c) => {
 
   const existing = await findUserByEmail(c.var.db, body.email);
   if (existing) {
-    await issueOtp(c.var.db, c.env, {
+    await issueOtp(c.var.db, c.var.cfg, {
       userId: existing.id,
       identifier: body.email,
       type: "recovery",
-      redirectTo: resolveRedirect(c.env, body.redirect_to),
+      redirectTo: resolveRedirect(c.var.cfg, body.redirect_to),
     });
   }
   return c.json({});
@@ -860,11 +920,11 @@ gotrue.post("/resend", async (c) => {
 
   const existing = await findUserByEmail(c.var.db, body.email);
   if (existing) {
-    await issueOtp(c.var.db, c.env, {
+    await issueOtp(c.var.db, c.var.cfg, {
       userId: existing.id,
       identifier: body.email,
       type: body.type,
-      redirectTo: resolveRedirect(c.env, body.redirect_to),
+      redirectTo: resolveRedirect(c.var.cfg, body.redirect_to),
     });
   }
   return c.json({});
@@ -970,8 +1030,13 @@ gotrue.post("/verify", async (c) => {
     throw errors.unprocessable("validation_failed", "Invalid type");
   }
 
+  // A typed 6-digit code is guessable, so cap attempts. The token_hash path
+  // carries a long secret and needs no throttle, but limiting uniformly keeps
+  // the branch simple and costs a legitimate caller nothing.
+  await limitVerify(c.var.db, c, "otp", body.email || body.phone || clientIp(c));
+
   const usesPhone = Boolean(body.phone) || body.type === "sms" || body.type === "phone_change";
-  const { session } = await verifyAndStart(c.var.auth, c.var.db, c.env, {
+  const { session } = await verifyAndStart(c.var.auth, c.var.db, c.var.cfg, {
     type: body.type,
     token: body.token,
     tokenHash: body.token_hash,
@@ -998,11 +1063,15 @@ gotrue.get("/verify", async (c) => {
     throw errors.unprocessable("validation_failed", "A token is required");
   }
 
-  const redirectTo = resolveRedirect(c.env, c.req.query("redirect_to"));
+  // The emailed link carries a long token_hash, but throttle by IP anyway so
+  // the endpoint cannot be used as an oracle at volume.
+  await limitVerify(c.var.db, c, "otp", clientIp(c));
+
+  const redirectTo = resolveRedirect(c.var.cfg, c.req.query("redirect_to"));
 
   try {
     // The emailed link carries the hash itself, not the typed code.
-    const { session } = await verifyAndStart(c.var.auth, c.var.db, c.env, {
+    const { session } = await verifyAndStart(c.var.auth, c.var.db, c.var.cfg, {
       type,
       tokenHash: token,
     });
@@ -1037,14 +1106,14 @@ gotrue.get("/authorize", async (c) => {
   if (!isSocialProvider(provider)) {
     throw errors.badRequest("validation_failed", `Unsupported provider: ${provider ?? ""}`);
   }
-  if (!providerEnabled(c.env, provider)) {
+  if (!providerEnabled(c.var.cfg, provider)) {
     throw errors.badRequest(
       "provider_disabled",
       `Provider ${provider} is not enabled on this instance`,
     );
   }
 
-  const redirectTo = resolveRedirect(c.env, c.req.query("redirect_to"));
+  const redirectTo = resolveRedirect(c.var.cfg, c.req.query("redirect_to"));
   const flowId = await startFlow(c.var.db, {
     provider,
     redirectTo,
@@ -1052,7 +1121,7 @@ gotrue.get("/authorize", async (c) => {
     codeChallengeMethod: c.req.query("code_challenge_method"),
   });
 
-  const callback = `${c.env.GOTRUE_URL}${BASE_PATH}/callback?flow=${flowId}`;
+  const callback = `${c.var.cfg.GOTRUE_URL}${BASE_PATH}/callback?flow=${flowId}`;
   const scopes = c.req.query("scopes")?.split(/[\s,]+/).filter(Boolean);
 
   const url = await providerAuthorizeUrl(c.var.auth, {
@@ -1123,7 +1192,7 @@ gotrue.get("/callback", async (c) => {
   }
 
   await markConsumed(c.var.db, flowId);
-  const session = await issueSession(c.var.auth, c.var.db, c.env, resolved.session.token);
+  const session = await issueSession(c.var.auth, c.var.db, c.var.cfg, resolved.session.token);
   const fragment = new URLSearchParams({
     access_token: session.access_token,
     expires_in: String(session.expires_in),
@@ -1172,8 +1241,10 @@ gotrue.post("/factors", async (c) => {
     );
   }
 
+  await requireAal2ForFactorChange(c.var.db, claims);
+
   const owner = await loadUser(c.var.db, claims.sub);
-  const enrolled = await enrollTotp(c.var.db, c.env, {
+  const enrolled = await enrollTotp(c.var.db, c.var.cfg, {
     userId: claims.sub,
     friendlyName: body.friendly_name,
     accountLabel: owner.phone || owner.email || owner.id,
@@ -1202,6 +1273,10 @@ gotrue.post("/factors/:factorId/verify", async (c) => {
     throw errors.unprocessable("validation_failed", "A challenge_id and code are required");
   }
 
+  // A TOTP code is only six digits; without a cap the open challenge window
+  // (five minutes) is enough to brute force it. Throttle per factor and IP.
+  await limitVerify(c.var.db, c, "mfa", c.req.param("factorId"));
+
   const factor = await loadFactor(c.var.db, claims.sub, c.req.param("factorId"));
   await verifyChallenge(c.var.db, {
     factor,
@@ -1225,13 +1300,14 @@ gotrue.post("/factors/:factorId/verify", async (c) => {
 
   // A new access token is required: the old one still carries aal1, and it
   // stays valid until it expires.
-  return c.json(await issueSession(c.var.auth, c.var.db, c.env, sessionRow.token));
+  return c.json(await issueSession(c.var.auth, c.var.db, c.var.cfg, sessionRow.token));
 });
 
 /** DELETE /factors/:factorId — unenrols a factor. */
 gotrue.delete("/factors/:factorId", async (c) => {
   const claims = await requireClaims(c.var.auth, c.req.header("authorization"));
   const factor = await loadFactor(c.var.db, claims.sub, c.req.param("factorId"));
+  await requireAal2ForFactorChange(c.var.db, claims);
   await deleteFactor(c.var.db, factor.id);
   return c.json({ id: factor.id });
 });
@@ -1247,7 +1323,7 @@ gotrue.get("/user/identities/authorize", async (c) => {
   if (!isSocialProvider(provider)) {
     throw errors.badRequest("validation_failed", `Unsupported provider: ${provider ?? ""}`);
   }
-  if (!providerEnabled(c.env, provider)) {
+  if (!providerEnabled(c.var.cfg, provider)) {
     throw errors.badRequest(
       "provider_disabled",
       `Provider ${provider} is not enabled on this instance`,
@@ -1264,14 +1340,14 @@ gotrue.get("/user/identities/authorize", async (c) => {
     throw errors.unauthorized("session_not_found", "Session not found");
   }
 
-  const redirectTo = resolveRedirect(c.env, c.req.query("redirect_to"));
+  const redirectTo = resolveRedirect(c.var.cfg, c.req.query("redirect_to"));
   const flowId = await startFlow(c.var.db, {
     provider,
     redirectTo,
     codeChallenge: c.req.query("code_challenge"),
     codeChallengeMethod: c.req.query("code_challenge_method"),
   });
-  const callback = `${c.env.GOTRUE_URL}${BASE_PATH}/callback?flow=${flowId}`;
+  const callback = `${c.var.cfg.GOTRUE_URL}${BASE_PATH}/callback?flow=${flowId}`;
 
   // Linking runs as the current session, so better-auth attaches the new
   // provider account to this user instead of creating another one.

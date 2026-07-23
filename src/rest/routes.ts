@@ -8,6 +8,7 @@ import { Hono, type Context } from "hono";
 
 import { createAuth, createDb, type Auth } from "../auth";
 import type { Env } from "../env";
+import { resolveConfig } from "../lib/config";
 import { restErrors } from "./errors";
 import { tableInfo, type TableInfo } from "./introspect";
 import { parseQuery, type ParsedQuery, type SelectEmbed } from "./parser";
@@ -30,7 +31,7 @@ import {
   type ResolvedEmbed,
 } from "./sql";
 
-type Vars = { auth: Auth; restAuth: RestAuthContext };
+type Vars = { auth: Auth; restAuth: RestAuthContext; cfg: Env };
 
 /** PostgREST's max-rows: the hard cap on rows a single GET may return. */
 const DEFAULT_MAX_ROWS = 1000;
@@ -42,9 +43,12 @@ export const rest = new Hono<{ Bindings: Env; Variables: Vars }>();
 // (Hono ignores a sub-app's own onError once mounted with .route()).
 
 rest.use("*", async (c, next) => {
-  const auth = createAuth(c.env);
+  // /rest/v1 is mounted outside the /auth/v1 config middleware, so resolve here.
+  const cfg = await resolveConfig(c.env, createDb(c.env));
+  const auth = createAuth(cfg);
+  c.set("cfg", cfg);
   c.set("auth", auth);
-  c.set("restAuth", await resolveRestAuth(c, auth));
+  c.set("restAuth", await resolveRestAuth(cfg, c, auth));
   await next();
 });
 
@@ -180,7 +184,7 @@ rest.on(["GET", "HEAD"], "/:table", async (c) => {
   const filters = filtersToSql(table, query.filters);
   const where = whereClause(filters.sql ? filters : null, rls);
 
-  const maxRows = Number(c.env.REST_MAX_ROWS ?? DEFAULT_MAX_ROWS);
+  const maxRows = Number(c.var.cfg.REST_MAX_ROWS ?? DEFAULT_MAX_ROWS);
   const limit = Math.min(query.limit ?? maxRows, maxRows);
   const offset = query.offset ?? 0;
 

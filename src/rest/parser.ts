@@ -140,6 +140,9 @@ function unquote(value: string): string {
 // select=
 // ---------------------------------------------------------------------------
 
+/** Column/table/alias tokens are plain SQL identifiers; nothing else is valid. */
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 function parseSelectItem(item: string, topLevel: boolean): SelectItem {
   if (item === "*") return { kind: "star" };
 
@@ -154,6 +157,11 @@ function parseSelectItem(item: string, topLevel: boolean): SelectItem {
   if (colon !== -1) {
     alias = item.slice(0, colon);
     rest = item.slice(colon + 1);
+    // The alias is emitted as a SQL identifier (AS "alias"); reject anything
+    // that is not a plain identifier so it can never reach SQL unquoted.
+    if (!IDENT.test(alias)) {
+      throw restErrors.parse(`"${alias}": invalid alias`);
+    }
   }
 
   const paren = rest.indexOf("(");
@@ -229,15 +237,21 @@ function parseOpBody(column: string, body: string): OpCond {
   return { kind: "op", column, op: op as FilterOp, value: rawValue, negated };
 }
 
+/** Cap on and=/or= tree nesting, so a crafted query cannot blow the stack. */
+const MAX_LOGIC_DEPTH = 10;
+
 /** One entry inside an or=/and= tree: `col.op.value` or `[not.]and(...)`/`[not.]or(...)`. */
-function parseTreeCond(raw: string): Cond {
+function parseTreeCond(raw: string, depth: number): Cond {
   const nested = raw.match(/^(not\.)?(and|or)\((.*)\)$/s);
   if (nested) {
+    if (depth >= MAX_LOGIC_DEPTH) {
+      throw restErrors.parse("logic tree nested too deeply");
+    }
     return {
       kind: "logic",
       op: nested[2] as "and" | "or",
       negated: Boolean(nested[1]),
-      children: splitTop(nested[3] ?? "", ",").map(parseTreeCond),
+      children: splitTop(nested[3] ?? "", ",").map((child) => parseTreeCond(child, depth + 1)),
     };
   }
   const dot = raw.indexOf(".");
@@ -253,7 +267,7 @@ function parseLogicParam(op: "and" | "or", negated: boolean, raw: string): Logic
     kind: "logic",
     op,
     negated,
-    children: splitTop(raw.slice(1, -1), ",").map(parseTreeCond),
+    children: splitTop(raw.slice(1, -1), ",").map((child) => parseTreeCond(child, 1)),
   };
 }
 
