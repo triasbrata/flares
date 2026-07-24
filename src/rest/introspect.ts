@@ -1,10 +1,10 @@
 /**
- * Runtime table introspection for /rest/v1.
+ * Table-exposure rules and introspection types for /rest/v1.
  *
  * There is no static registry of userland tables: developers create them with
- * their own D1 migrations, and this module discovers them via PRAGMAs — the
- * SQLite equivalent of PostgREST's schema cache. Flares' own tables (auth,
- * policies, rate limits) are never exposed.
+ * their own D1 migrations, and `TableRepository.tableInfo` discovers them via
+ * PRAGMAs — the SQLite equivalent of PostgREST's schema cache. Flares' own
+ * tables (auth, policies, rate limits) are never exposed.
  */
 
 import { getTableName } from "drizzle-orm";
@@ -52,43 +52,4 @@ export function isExposable(name: string): boolean {
     !name.startsWith("sqlite_") &&
     !name.startsWith("_cf_")
   );
-}
-
-/**
- * Introspects one exposable table. Returns null when the table is internal,
- * missing, or the name is not a plain identifier — callers map null to
- * PGRST205 so hidden and nonexistent tables are indistinguishable.
- */
-export async function tableInfo(db: D1Database, name: string): Promise<TableInfo | null> {
-  if (!isExposable(name)) return null;
-
-  const cols = await db.prepare(`PRAGMA table_info("${name}")`).all<{
-    name: string;
-    type: string;
-    pk: number;
-  }>();
-  if (!cols.results.length) return null;
-
-  const fks = await db.prepare(`PRAGMA foreign_key_list("${name}")`).all<{
-    table: string;
-    from: string;
-    to: string | null;
-  }>();
-
-  const columns: ColumnInfo[] = cols.results.map((c) => ({
-    name: c.name,
-    type: (c.type ?? "").toUpperCase(),
-    pk: c.pk > 0,
-  }));
-
-  return {
-    name,
-    columns,
-    columnNames: new Set(columns.map((c) => c.name)),
-    pk: cols.results
-      .filter((c) => c.pk > 0)
-      .sort((a, b) => a.pk - b.pk)
-      .map((c) => c.name),
-    fks: fks.results.map((f) => ({ from: f.from, table: f.table, to: f.to ?? "rowid" })),
-  };
 }

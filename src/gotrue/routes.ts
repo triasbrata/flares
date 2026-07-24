@@ -3,15 +3,20 @@ import { Hono } from "hono";
 import { createAuth, createDb } from "../auth";
 import { resolveConfig } from "../lib/config";
 import { buildContainer, type GotrueHonoEnv } from "./container";
-import { IdentityHandler } from "./handlers/identity.handler";
-import { LogoutHandler } from "./handlers/logout.handler";
-import { MfaHandler } from "./handlers/mfa.handler";
-import { OauthHandler } from "./handlers/oauth.handler";
-import { OtpHandler } from "./handlers/otp.handler";
-import { SignupHandler } from "./handlers/signup.handler";
-import { TokenHandler } from "./handlers/token.handler";
-import { UserHandler } from "./handlers/user.handler";
-import { VerifyHandler } from "./handlers/verify.handler";
+import { identityAuthorize, identityUnlink } from "./handlers/identity.handler";
+import { logout } from "./handlers/logout.handler";
+import {
+  challengeFactor,
+  enrollFactor,
+  removeFactor,
+  verifyFactor,
+} from "./handlers/mfa.handler";
+import { oauthAuthorize, oauthCallback } from "./handlers/oauth.handler";
+import { recover, requestOtp, resend } from "./handlers/otp.handler";
+import { signUp } from "./handlers/signup.handler";
+import { token } from "./handlers/token.handler";
+import { getUser, reauthenticate, updateUser } from "./handlers/user.handler";
+import { verifyGet, verifyPost } from "./handlers/verify.handler";
 
 /**
  * The GoTrue router: route registration only. Request parsing lives in
@@ -36,30 +41,30 @@ gotrue.use("*", async (c, next) => {
   await next();
 });
 
-gotrue.post("/signup", (c) => new SignupHandler(c.var.svc).signUp(c));
+gotrue.post("/signup", signUp);
 
-gotrue.post("/token", (c) => new TokenHandler(c.var.svc).token(c));
+gotrue.post("/token", token);
 
-gotrue.get("/user", (c) => new UserHandler(c.var.svc).get(c));
-gotrue.put("/user", (c) => new UserHandler(c.var.svc).update(c));
-gotrue.get("/reauthenticate", (c) => new UserHandler(c.var.svc).reauthenticate(c));
+gotrue.get("/user", getUser);
+gotrue.put("/user", updateUser);
+gotrue.get("/reauthenticate", reauthenticate);
 
-gotrue.post("/otp", (c) => new OtpHandler(c.var.svc).request(c));
-gotrue.post("/recover", (c) => new OtpHandler(c.var.svc).recover(c));
-gotrue.post("/resend", (c) => new OtpHandler(c.var.svc).resend(c));
+gotrue.post("/otp", requestOtp);
+gotrue.post("/recover", recover);
+gotrue.post("/resend", resend);
 
-gotrue.post("/verify", (c) => new VerifyHandler(c.var.svc).post(c));
-gotrue.get("/verify", (c) => new VerifyHandler(c.var.svc).get(c));
+gotrue.post("/verify", verifyPost);
+gotrue.get("/verify", verifyGet);
 
-gotrue.get("/authorize", (c) => new OauthHandler(c.var.svc).authorize(c));
-gotrue.get("/callback", (c) => new OauthHandler(c.var.svc).callback(c));
+gotrue.get("/authorize", oauthAuthorize);
+gotrue.get("/callback", oauthCallback);
 
-gotrue.post("/logout", (c) => new LogoutHandler(c.var.svc).logout(c));
+gotrue.post("/logout", logout);
 
-gotrue.post("/factors", (c) => new MfaHandler(c.var.svc).enroll(c));
-gotrue.post("/factors/:factorId/challenge", (c) => new MfaHandler(c.var.svc).challenge(c));
-gotrue.post("/factors/:factorId/verify", (c) => new MfaHandler(c.var.svc).verify(c));
-gotrue.delete("/factors/:factorId", (c) => new MfaHandler(c.var.svc).remove(c));
+gotrue.post("/factors", enrollFactor);
+gotrue.post("/factors/:factorId/challenge", challengeFactor);
+gotrue.post("/factors/:factorId/verify", verifyFactor);
+gotrue.delete("/factors/:factorId", removeFactor);
 
-gotrue.get("/user/identities/authorize", (c) => new IdentityHandler(c.var.svc).authorize(c));
-gotrue.delete("/user/identities/:identityId", (c) => new IdentityHandler(c.var.svc).unlink(c));
+gotrue.get("/user/identities/authorize", identityAuthorize);
+gotrue.delete("/user/identities/:identityId", identityUnlink);

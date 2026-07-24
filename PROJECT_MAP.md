@@ -69,8 +69,8 @@ behind `I*Repository` interfaces. `container.ts` wires them per request.
 ### `src/gotrue/routes.ts` (~90 lines)
 Route registration only. Exports the `gotrue` Hono router. Middleware builds
 `db`/`cfg`/`auth` (reusing app-level values when mounted under `src/index.ts`)
-plus the DI container (`buildContainer`) into `c.var.svc`; each route
-instantiates its handler class with the container.
+plus the DI container (`buildContainer`) into `c.var.svc`; routes register
+the handler functions directly (they read `c.var.svc` per call).
 Route table:
 
 | Method | Path | Purpose |
@@ -109,23 +109,30 @@ are injected as thunks so a misconfigured backend only fails requests that
 actually send.
 Keywords: dependency injection, container, per-request wiring.
 
-### `src/gotrue/handlers/` (one class per route area)
+### `src/gotrue/handlers/` (one file per route area, one function per endpoint)
 HTTP layer: parse request, enforce request-shaped validation, call services,
-shape the response. No DB access, no business rules. Each class takes
-`GotrueContainer` in its constructor.
+shape the response. No DB access, no business rules. Handlers are stateless
+exported functions `(c: GotrueContext) => Response` that read the container
+from `c.var.svc` per call.
 - `http.ts` — `clientIp(c)`, `pathParam(c, name)`, `readJson<T>(c)`
   (malformed body → `{}`).
-- `signup.handler.ts` — POST /signup (email/phone/anonymous branching).
-- `token.handler.ts` — POST /token, all four grant types.
-- `user.handler.ts` — GET/PUT /user, GET /reauthenticate.
-- `otp.handler.ts` — POST /otp, /recover, /resend (anti-enumeration 200s).
-- `verify.handler.ts` — POST/GET /verify (GET: fragment redirect + error
-  fragment mapping).
-- `oauth.handler.ts` — GET /authorize, GET /callback.
-- `logout.handler.ts` — POST /logout (scope global/local/others, always 204).
-- `mfa.handler.ts` — /factors enrol/challenge/verify/unenrol.
-- `identity.handler.ts` — GET /user/identities/authorize, DELETE
-  /user/identities/:identityId.
+- `signup.handler.ts` — `signUp`: POST /signup (email/phone/anonymous
+  branching).
+- `token.handler.ts` — `token`: POST /token, all four grant types.
+- `user.handler.ts` — `getUser`/`updateUser`/`reauthenticate`: GET/PUT /user,
+  GET /reauthenticate.
+- `otp.handler.ts` — `requestOtp`/`recover`/`resend`: POST /otp, /recover,
+  /resend (anti-enumeration 200s).
+- `verify.handler.ts` — `verifyPost`/`verifyGet`: POST/GET /verify (GET:
+  fragment redirect + error fragment mapping).
+- `oauth.handler.ts` — `oauthAuthorize`/`oauthCallback`: GET /authorize,
+  GET /callback.
+- `logout.handler.ts` — `logout`: POST /logout (scope global/local/others,
+  always 204).
+- `mfa.handler.ts` — `enrollFactor`/`challengeFactor`/`verifyFactor`/
+  `removeFactor`: /factors enrol/challenge/verify/unenrol.
+- `identity.handler.ts` — `identityAuthorize`/`identityUnlink`: GET
+  /user/identities/authorize, DELETE /user/identities/:identityId.
 Keywords: handlers, HTTP parsing, request validation, response shaping.
 
 ### `src/gotrue/services/` (business logic, `I*Service` interfaces)
@@ -235,17 +242,74 @@ migrations. RLS is emulated (SQLite has none): policies live in the
 `rest_policy` table and are compiled into every query; `service_role`
 bypasses them, no policy = deny.
 
-### `src/rest/routes.ts` (~330 lines)
-Exports the `rest` Hono router. Routes: `GET/HEAD /:table` (select,
-filters, order, limit/offset, `Prefer: count=exact` → `Content-Range`,
-`Accept: vnd.pgrst.object+json` → single object or 406 PGRST116),
-`POST /:table` (insert/bulk/upsert via `Prefer: resolution=*` +
-`on_conflict`), `PATCH /:table`, `DELETE /:table`, `ALL /rpc/:fn`
-(always PGRST202 — no SQL functions on D1). Middleware resolves
-`RestAuthContext` per request. WITH CHECK is evaluated before writes
-(per candidate row on insert; violating-row count query on update).
-Keywords: PostgREST routes, from(), select, insert, upsert, update, delete,
-single, count, Content-Range, Prefer.
+Layered **handler → service → repository** (see CLAUDE.md "Architecture
+rules"), like `src/gotrue/`: `routes.ts` registers routes and builds the
+per-request container; `handlers/` parse HTTP; `services/` orchestrate
+RLS + data ops; `repositories/` own all D1 access. `parser.ts`, `sql.ts`,
+`rls.ts` stay as pure modules the services call.
+
+### `src/rest/routes.ts` (~45 lines)
+Route registration only. Exports the `rest` Hono router. Middleware resolves
+config, builds `auth`, the DI container (`buildRestContainer` → `c.var.svc`)
+and the caller's `RestAuthContext` (`c.var.restAuth`, 401 PGRST301 when no
+key). Routes: `ALL /rpc/:fn`, `GET/HEAD /:table`, `POST /:table`,
+`PATCH /:table`, `DELETE /:table` — handler functions registered directly.
+Keywords: PostgREST routes, routing, DI container wiring.
+
+### `src/rest/container.ts` (~40 lines)
+Per-request DI container. Exports: `RestContainer` (`cfg`, `restAuth:
+IRestAuthService`, `data: IRestDataService`), `buildRestContainer(rawDb, db,
+cfg, auth)` (wires `TableRepository` on the raw D1 binding, `PolicyRepository`
+on drizzle, `RlsService`, `RestDataService`, `RestAuthService`),
+`RestVars`/`RestHonoEnv`/`RestContext` (Hono typing).
+Keywords: dependency injection, container, per-request wiring.
+
+### `src/rest/handlers/` (one file per operation, one function per endpoint)
+HTTP layer: parse query string/body/headers, call `RestDataService`, shape
+the response. No D1 access, no policy logic. Stateless exported functions
+reading the container from `c.var.svc` per call.
+- `http.ts` — `Prefer` parsing (`parsePrefer`), `wantsSingle`
+  (`Accept: vnd.pgrst.object+json`), `pathParam`, `respondRows` (`.single()`
+  unwrap or 406 PGRST116), `projectRows` (vertical filtering of mutation
+  representations).
+- `query.handler.ts` — `readRows`: GET/HEAD (select, `Content-Range`,
+  count=exact).
+- `insert.handler.ts` — `insertRows`: POST (insert/bulk/upsert; body
+  validation).
+- `update.handler.ts` — `updateRows`: PATCH.
+- `delete.handler.ts` — `deleteRows`: DELETE.
+- `rpc.handler.ts` — `callRpc`: always PGRST202 (no SQL functions on D1).
+Keywords: handlers, Prefer, single, Content-Range, response shaping.
+
+### `src/rest/services/` (business logic, `I*Service` interfaces)
+- `data.service.ts` (~190 lines) — `RestDataService`: `requireTable`
+  (PGRST205), `select` (RLS USING + embeds resolved with the embedded
+  table's own select RLS + filters + order + `REST_MAX_ROWS` cap + optional
+  exact count; embeds JSON-decoded in place), `insert` (WITH CHECK per
+  candidate row before writing), `update` (WITH CHECK via violating-row
+  count), `remove`. Assembles SQL through `sql.ts` builders, executes
+  through `TableRepository`.
+- `rls.service.ts` (~135 lines) — `RlsService`: `policiesFor` filtering
+  (operation + role, `all`/`*`/`public` matching), `usingFragment` (OR of
+  applicable USING exprs; `0=1` when none — deny by default),
+  `enforceInsertChecks`, `enforceUpdateChecks` (both no-ops for
+  `service_role`; throw 42501 on violation). Compilation itself is pure and
+  lives in `../rls.ts`.
+- `rest-auth.service.ts` (~75 lines) — `RestAuthService.resolve`:
+  PostgREST-style role resolution (static key → `anon`/`service_role` via
+  `safeEqual`, three-segment bearer → verified JWT → its `role` claim;
+  PGRST301 otherwise).
+Keywords: services, RLS enforcement, role resolution, data operations.
+
+### `src/rest/repositories/` (all D1 access, `I*Repository` interfaces)
+- `table.repository.ts` — raw D1 binding: `tableInfo(name)` (PRAGMA
+  `table_info` + `foreign_key_list` → columns, pk, FKs; null for
+  internal/missing tables), `all(sql, params)`, `first(sql, params)`.
+  Deliberately bypasses drizzle — userland tables are discovered at
+  runtime, not in the schema.
+- `policy.repository.ts` — `rest_policy` reads via drizzle
+  (`listForTable`); writes belong to the admin surface.
+Keywords: repositories, PRAGMA introspection, raw D1 execution.
 
 ### `src/rest/parser.ts` (~290 lines)
 PostgREST query-string grammar (the subset postgrest-js emits):
@@ -267,24 +331,25 @@ own select RLS applies inside), `orderClause`, `buildInsert` (bulk +
 `ON CONFLICT` upsert), `buildUpdate`, `buildDelete`, `assertColumn`.
 Keywords: SQL builder, embeds, resource embedding, upsert, RETURNING.
 
-### `src/rest/rls.ts` (~230 lines)
-Emulated row-level security. Exports: `resolveRestAuth` (role resolution:
-static key → `anon`/`service_role`, verified JWT → its `role` claim),
-`RestAuthContext`, `policiesFor`, `usingFragment` (OR of applicable USING
-exprs; `0=1` when none — deny by default), `checkFragment` (WITH CHECK with
-candidate-row overlay; falls back to USING like Postgres), `checkPolicies`,
-`compileExpr` (`auth.uid()`/`auth.role()`/`auth.email()` become bound
-params; `auth.jwt()` is rejected), `bindable`.
-Keywords: RLS, policies, USING, WITH CHECK, auth.uid, role resolution,
-service_role bypass.
+### `src/rest/rls.ts` (~130 lines)
+Emulated RLS — the pure compilation half (policy loading/enforcement live in
+`services/rls.service.ts`, caller resolution in
+`services/rest-auth.service.ts`). Exports: `RestAuthContext`,
+`PolicyOperation`, `Policy`, `SqlFragment`, `bindable`, `compileExpr`
+(`auth.uid()`/`auth.role()`/`auth.email()` become bound params;
+`auth.jwt()` is rejected; also used by the admin policy validator),
+`checkFragment` (WITH CHECK with candidate-row overlay; falls back to USING
+like Postgres; throws 42501 when no usable policy).
+Keywords: RLS compilation, policies, USING, WITH CHECK, auth.uid.
 
-### `src/rest/introspect.ts` (~100 lines)
-Runtime schema cache. Exports: `tableInfo(db, name)` (PRAGMA `table_info` +
-`foreign_key_list` → columns, pk, FKs), `isExposable`, `TableInfo`.
-Internal tables (everything in drizzle `schema`, `d1_migrations`,
-`sqlite_*`, `_cf_*`) are never exposed — hidden and nonexistent tables both
-read as PGRST205. Keywords: introspection, PRAGMA, schema cache, table
-discovery, hidden tables.
+### `src/rest/introspect.ts` (~55 lines)
+Table-exposure rules and introspection types. Exports: `isExposable`
+(identifier charset + internal-table blocklist), `ColumnInfo`, `ForeignKey`,
+`TableInfo`. The PRAGMA introspection itself lives in
+`repositories/table.repository.ts`. Internal tables (everything in drizzle
+`schema`, `d1_migrations`, `sqlite_*`, `_cf_*`) are never exposed — hidden
+and nonexistent tables both read as PGRST205.
+Keywords: introspection types, schema cache, hidden tables.
 
 ### `src/rest/errors.ts` (~100 lines)
 PostgREST error contract: `RestError` (`{code, details, hint, message}`),
@@ -296,19 +361,59 @@ Keywords: PostgREST errors, PGRST codes, SQLSTATE.
 
 ## Admin layer (`src/admin/`)
 
-### `src/admin/routes.ts` (~240 lines)
-Exports the `admin` Hono router, mounted at `/admin/v1`. Service-role-gated
-(accepts the env `SERVICE_ROLE_KEY` or its config override; anon is forbidden
-403) — deliberately outside `/rest/v1` so the `config` and `rest_policy`
-tables stay hidden from the PostgREST surface. Config routes: `GET /config`
-(list overrides, secret values redacted), `PUT /config` (`{key,value}`;
-rejects unknown/non-overridable keys and non-string values 400),
-`DELETE /config/:key` (revert to env). Policy routes (RLS management over the
-wire): `GET /policies[?table=]`, `POST /policies` (`{name?, table, operation,
-roles?, using, check}`; operation enum, table must be exposable, expressions
-compile-checked — `auth.jwt()` and `;` rejected), `PATCH /policies/:id`,
-`DELETE /policies/:id` (404 on missing id). Errors use the GoTrue envelope.
-Keywords: admin, runtime config endpoint, RLS policy management, service role.
+Layered **handler → service → repository** (see CLAUDE.md "Architecture
+rules"), like `src/gotrue/` and `src/rest/`. Mounted at `/admin/v1`,
+service-role-gated — deliberately outside `/rest/v1` so the `config` and
+`rest_policy` tables stay hidden from the PostgREST surface. Errors use the
+GoTrue envelope.
+
+### `src/admin/routes.ts` (~50 lines)
+Route registration only. Exports the `admin` Hono router. Middleware
+resolves config, builds the DI container (`buildAdminContainer` →
+`c.var.svc`) and enforces the service-role gate
+(`AdminAuthService.requireServiceRole` on `apikey`/bearer via `bearerFrom`).
+Routes: `GET/PUT /config`, `DELETE /config/:key`, `GET/POST /policies`,
+`PATCH/DELETE /policies/:id`.
+Keywords: admin routing, service-role gate, DI container wiring.
+
+### `src/admin/container.ts` (~35 lines)
+`AdminContainer` (`auth: IAdminAuthService`, `config: IConfigService`,
+`policies: IPolicyService`), `buildAdminContainer(db, env, cfg)`,
+`AdminVars`/`AdminHonoEnv`/`AdminContext` (Hono typing). ConfigService gets
+the raw deployment env — `setConfig` encrypts with `BETTER_AUTH_SECRET`,
+which is never overridable.
+Keywords: dependency injection, container.
+
+### `src/admin/handlers/` (one function per endpoint)
+Stateless exported functions reading the container from `c.var.svc` per call.
+- `config.handler.ts` — `listConfig`/`setConfig`/`removeConfig`: GET /config
+  (list, secrets redacted), PUT /config (`{key,value}`), DELETE /config/:key.
+- `policy.handler.ts` — `listPolicies`/`createPolicy`/`updatePolicy`/
+  `removePolicy`: GET /policies[?table=], POST /policies (201),
+  PATCH/DELETE /policies/:id (integer id check; 404 on missing).
+Keywords: admin handlers, config endpoints, policy endpoints.
+
+### `src/admin/services/`
+- `admin-auth.service.ts` — `AdminAuthService.requireServiceRole`: accepts
+  the env `SERVICE_ROLE_KEY` or its config override (`safeEqual`); anon is
+  forbidden 403.
+- `config.service.ts` — `ConfigService`: `list`/`set`/`remove` with key
+  validation (rejects unknown/non-overridable keys and non-string values
+  400); thin policy layer over the shared store in `src/lib/config.ts`.
+- `policy.service.ts` — `PolicyService`: policy body validation (operation
+  enum, table must be exposable via `isExposable`, expressions
+  compile-checked with `compileExpr` — `auth.jwt()` and `;` rejected) +
+  CRUD returning the wire shape (`policyJson`: Postgres CREATE POLICY
+  vocabulary `using`/`check`).
+Keywords: admin services, service-role gate, config validation, policy
+validation.
+
+### `src/admin/repositories/`
+- `policy-admin.repository.ts` — `PolicyAdminRepository`: full CRUD on
+  `rest_policy` via drizzle (`list`, `insert`, `update`, `delete`, all
+  `.returning()`); the REST surface's own `PolicyRepository` reads a
+  narrower projection, this one owns the writes.
+Keywords: admin repository, rest_policy CRUD.
 
 ## Lib (`src/lib/`)
 
