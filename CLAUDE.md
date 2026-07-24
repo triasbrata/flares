@@ -87,14 +87,16 @@ Details per file (exports, routes, tables, env vars): see `PROJECT_MAP.md`.
 ## Architecture rules (strict)
 
 Every feature surface follows **handler → service → repository**, applying
-**DRY, KISS, and SOLID** strictly. The GoTrue surface (`src/gotrue/`) is the
-reference implementation; new surfaces and refactors of existing ones
-(admin, rest) must converge on the same shape.
+**DRY, KISS, and SOLID** strictly. All surfaces (`src/gotrue/`, `src/rest/`,
+`src/admin/`) implement this shape; new surfaces must follow it too.
 
 - **Handler** (`handlers/`): HTTP only — parse/validate the request, call
   services, shape the response. Never touches drizzle/D1 or better-auth
-  internals directly. One class per route area, constructor takes the
-  container.
+  internals directly. Stateless exported functions, one function per
+  endpoint, one file per route area; the container is read from `c.var.svc`
+  inside the function (never captured in module scope). Routes register the
+  functions directly. No god functions — an endpoint's function does that
+  endpoint only; shared parsing lives in `handlers/http.ts`.
 - **Service** (`services/`): all business logic. Class implementing an
   `I*Service` interface; dependencies (repositories, other services, `Auth`,
   `Env`) injected via constructor. Services never read the Hono context.

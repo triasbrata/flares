@@ -1,9 +1,9 @@
 /**
- * Emulated row-level security.
+ * Emulated row-level security — the pure compilation half.
  *
- * SQLite has no RLS, so Postgres semantics are reproduced here: policies from
- * the `rest_policy` table are compiled into WHERE fragments (USING) and
- * per-row validations (WITH CHECK) on every query. Semantics mirror Postgres
+ * SQLite has no RLS, so Postgres semantics are reproduced: policies from the
+ * `rest_policy` table are compiled into WHERE fragments (USING) and per-row
+ * validations (WITH CHECK) on every query. Semantics mirror Postgres
  * permissive policies:
  *
  *   - no policy for the caller's role  → deny (select sees zero rows,
@@ -14,15 +14,13 @@
  * Policy expressions are developer-authored SQL over the table's columns plus
  * `auth.uid()` / `auth.role()` / `auth.email()`, which are replaced with bound
  * parameters from the verified JWT — never string-interpolated.
+ *
+ * Policy loading and enforcement (the DB-touching half) live in
+ * `services/rls.service.ts`; caller resolution in
+ * `services/rest-auth.service.ts`.
  */
 
-import { eq } from "drizzle-orm";
-
-import type { Auth, Db } from "../auth";
-import type { Env } from "../env";
-import { restPolicy } from "../db/schema";
-import { safeEqual } from "../lib/apikey";
-import { verifyAccessToken, type AccessTokenClaims } from "../lib/jwt";
+import type { AccessTokenClaims } from "../lib/jwt";
 import { restErrors } from "./errors";
 
 export interface RestAuthContext {
@@ -33,89 +31,11 @@ export interface RestAuthContext {
   claims: AccessTokenClaims | null;
 }
 
-/**
- * Resolves the caller to a role, PostgREST-style: a verified JWT wins,
- * otherwise the static key presented decides between anon and service_role.
- * supabase-js sends `apikey` on every call and puts the access token (or the
- * same static key) in `Authorization: Bearer`.
- */
-export async function resolveRestAuth(
-  env: Env,
-  c: { req: { header(name: string): string | undefined } },
-  auth: Auth,
-): Promise<RestAuthContext> {
-  const anonKey = env.ANON_KEY;
-  const serviceKey = env.SERVICE_ROLE_KEY;
-  if (!anonKey && !serviceKey) {
-    throw new Error("Server is missing ANON_KEY and SERVICE_ROLE_KEY");
-  }
-
-  const apikey = c.req.header("apikey") ?? "";
-  const authorization = c.req.header("authorization") ?? "";
-  const bearer = authorization.toLowerCase().startsWith("bearer ")
-    ? authorization.slice(7)
-    : "";
-
-  const presented = bearer || apikey;
-  if (!presented) throw restErrors.noApiKey();
-
-  // Static keys first: they are opaque strings, never JWTs.
-  if (serviceKey && safeEqual(presented, serviceKey)) {
-    return { role: "service_role", uid: null, email: null, claims: null };
-  }
-  if (anonKey && safeEqual(presented, anonKey)) {
-    return { role: "anon", uid: null, email: null, claims: null };
-  }
-
-  if (presented.split(".").length === 3) {
-    let claims: AccessTokenClaims;
-    try {
-      claims = await verifyAccessToken(auth, presented);
-    } catch {
-      throw restErrors.badJwt();
-    }
-    return {
-      role: typeof claims.role === "string" && claims.role ? claims.role : "authenticated",
-      uid: claims.sub,
-      email: typeof claims.email === "string" ? claims.email : null,
-      claims,
-    };
-  }
-
-  throw restErrors.badJwt("Invalid API key");
-}
-
 export type PolicyOperation = "select" | "insert" | "update" | "delete";
 
 export interface Policy {
   usingExpr: string | null;
   checkExpr: string | null;
-}
-
-/** Policies applying to this table+operation+role. `all` rows match every op. */
-export async function policiesFor(
-  db: Db,
-  table: string,
-  operation: PolicyOperation,
-  role: string,
-): Promise<Policy[]> {
-  const rows = await db
-    .select({
-      operation: restPolicy.operation,
-      roles: restPolicy.roles,
-      usingExpr: restPolicy.usingExpr,
-      checkExpr: restPolicy.checkExpr,
-    })
-    .from(restPolicy)
-    .where(eq(restPolicy.tableName, table));
-
-  return rows
-    .filter((r) => r.operation === operation || r.operation === "all")
-    .filter((r) => {
-      const roles = r.roles.split(",").map((s) => s.trim());
-      return roles.includes(role) || roles.includes("*") || roles.includes("public");
-    })
-    .map((r) => ({ usingExpr: r.usingExpr, checkExpr: r.checkExpr }));
 }
 
 export interface SqlFragment {
@@ -179,30 +99,6 @@ export function compileExpr(
 }
 
 /**
- * USING fragment for select/update/delete. Returns:
- *   null                  → service_role (no restriction)
- *   { sql: "0=1" }        → deny (no applicable policy)
- *   { sql, params }       → OR of every applicable policy's USING
- */
-export async function usingFragment(
-  db: Db,
-  table: string,
-  operation: PolicyOperation,
-  auth: RestAuthContext,
-): Promise<SqlFragment | null> {
-  if (auth.role === "service_role") return null;
-  const policies = await policiesFor(db, table, operation, auth.role);
-  const usable = policies.filter((p) => p.usingExpr);
-  if (!usable.length) return { sql: "0=1", params: [] };
-
-  const compiled = usable.map((p) => compileExpr(p.usingExpr!, auth));
-  return {
-    sql: compiled.map((f) => `(${f.sql})`).join(" OR "),
-    params: compiled.flatMap((f) => f.params),
-  };
-}
-
-/**
  * WITH CHECK fragment for one candidate row (insert, or update overlay).
  * Returns null when the caller is service_role. Throws 42501 when no policy
  * carries a usable check for this role — deny by default, like Postgres with
@@ -230,15 +126,4 @@ export function checkFragment(
     sql: compiled.map((f) => `(${f.sql})`).join(" OR "),
     params: compiled.flatMap((f) => f.params),
   };
-}
-
-/** Convenience wrapper: fetch insert/update policies once for check use. */
-export async function checkPolicies(
-  db: Db,
-  table: string,
-  operation: PolicyOperation,
-  auth: RestAuthContext,
-): Promise<Policy[]> {
-  if (auth.role === "service_role") return [];
-  return policiesFor(db, table, operation, auth.role);
 }

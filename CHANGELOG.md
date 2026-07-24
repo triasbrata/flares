@@ -11,6 +11,40 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 ## [Unreleased]
 
 ### Changed
+- Converted the handler layer on all three surfaces (`src/gotrue/`,
+  `src/rest/`, `src/admin/`) from per-request handler classes to stateless
+  exported functions — one function per endpoint, container read from
+  `c.var.svc` inside the function. Routes now register handler functions
+  directly (`gotrue.post("/signup", signUp)`) instead of
+  `(c) => new XHandler(c.var.svc).method(c)`, removing the per-route
+  instantiation closures. Services/repositories keep class + `I*` interface
+  DI; wire behavior unchanged. (2026-07-24)
+- Restructured the admin surface (`src/admin/`) into the same strict
+  handler → service → repository architecture as gotrue/rest — the last
+  surface to migrate; the shape is now uniform across the codebase:
+  `handlers/` (`config.handler.ts`, `policy.handler.ts`), `services/`
+  (`AdminAuthService` — service-role gate; `ConfigService` — override
+  list/set/remove with key validation over `src/lib/config.ts`;
+  `PolicyService` — policy body validation + CRUD), `repositories/`
+  (`PolicyAdminRepository` — full `rest_policy` CRUD), wired per request by
+  `container.ts` (`buildAdminContainer`). `routes.ts` shrank from ~240 lines
+  to registration + gate middleware; the gate now reuses `bearerFrom` from
+  `src/lib/jwt.ts`. Wire behavior unchanged (full e2e suite passes).
+  (2026-07-24)
+- Restructured the REST surface (`src/rest/`) into the same strict
+  handler → service → repository architecture as `src/gotrue/`:
+  `handlers/` (query/insert/update/delete/rpc + Prefer/single/projection
+  helpers), `services/` (`RestDataService` — RLS-aware select/insert/update/
+  delete orchestration; `RlsService` — policy loading + USING/WITH CHECK
+  enforcement; `RestAuthService` — PostgREST-style role resolution),
+  `repositories/` (`TableRepository` — PRAGMA introspection + raw D1
+  execution; `PolicyRepository` — `rest_policy` reads), wired per request by
+  `container.ts` (`buildRestContainer`). `routes.ts` shrank from ~350 lines
+  to registration only; `rls.ts` is now the pure compilation half
+  (`compileExpr`/`checkFragment` — still shared with the admin policy
+  validator) and `introspect.ts` keeps only exposure rules + types. Pure
+  modules `parser.ts`/`sql.ts`/`errors.ts` unchanged. Wire behavior
+  unchanged (full e2e suite passes). (2026-07-23)
 - Restructured the GoTrue surface (`src/gotrue/`) into a strict
   handler → service → repository architecture with class-based constructor DI:
   `handlers/` (HTTP parsing/response only), `services/` (business logic behind
