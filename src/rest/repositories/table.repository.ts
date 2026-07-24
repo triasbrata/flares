@@ -27,6 +27,8 @@ export class TableRepository implements ITableRepository {
     const cols = await this.db.prepare(`PRAGMA table_info("${name}")`).all<{
       name: string;
       type: string;
+      notnull: number;
+      dflt_value: string | null;
       pk: number;
     }>();
     if (!cols.results.length) return null;
@@ -39,8 +41,10 @@ export class TableRepository implements ITableRepository {
 
     const columns: ColumnInfo[] = cols.results.map((c) => ({
       name: c.name,
-      type: (c.type ?? "").toUpperCase(),
+      type: c.type ?? "",
       pk: c.pk > 0,
+      notnull: c.notnull > 0,
+      default: c.dflt_value ?? null,
     }));
 
     return {

@@ -19,9 +19,13 @@ const INTERNAL_TABLES = new Set<string>([
 
 export interface ColumnInfo {
   name: string;
-  /** Declared type, uppercased ("TEXT", "INTEGER", …, possibly ""). */
+  /** Declared type as written in the schema ("TEXT", "uuid", "timestamptz", …, possibly ""). */
   type: string;
   pk: boolean;
+  /** NOT NULL constraint present. */
+  notnull: boolean;
+  /** Default-value expression as SQLite reports it, or null when none. */
+  default: string | null;
 }
 
 export interface ForeignKey {

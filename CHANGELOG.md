@@ -10,7 +10,26 @@ Every code change must add an entry under `[Unreleased]` in the same commit
 
 ## [Unreleased]
 
+### Added
+- Schema introspection on the admin surface for the dashboard's Table Editor:
+  `GET /admin/v1/tables` lists the exposable userland tables
+  (`{ tables: [{ name }] }`, internal Flares/SQLite tables hidden, sorted by
+  name) and `GET /admin/v1/tables/:table` describes one table's columns
+  (`name`, `type`, `pk`, `notnull`, `default`), `primaryKey`, and
+  `foreignKeys` (`{ column, references: { table, column } }`); 404 (GoTrue
+  envelope, `table_not_found`) for hidden/missing tables. Service-role gated.
+  New `src/admin/handlers/schema.handler.ts`,
+  `src/admin/services/schema.service.ts`,
+  `src/admin/repositories/schema.repository.ts` (raw `sqlite_master` read +
+  reuse of the REST `TableRepository`); e2e suite
+  `test/e2e/rest/introspect.test.ts`. (2026-07-24)
+
 ### Changed
+- Extended REST introspection `ColumnInfo`/`TableRepository.tableInfo` to also
+  carry a column's `notnull` flag and `default` expression, and to preserve
+  the declared type as written (previously uppercased; `type` is not used in
+  the REST wire output). Backs the admin Table-Editor introspection.
+  (2026-07-24)
 - Converted the handler layer on all three surfaces (`src/gotrue/`,
   `src/rest/`, `src/admin/`) from per-request handler classes to stateless
   exported functions — one function per endpoint, container read from
