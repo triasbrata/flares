@@ -303,10 +303,11 @@ Keywords: services, RLS enforcement, role resolution, data operations.
 
 ### `src/rest/repositories/` (all D1 access, `I*Repository` interfaces)
 - `table.repository.ts` — raw D1 binding: `tableInfo(name)` (PRAGMA
-  `table_info` + `foreign_key_list` → columns, pk, FKs; null for
-  internal/missing tables), `all(sql, params)`, `first(sql, params)`.
-  Deliberately bypasses drizzle — userland tables are discovered at
-  runtime, not in the schema.
+  `table_info` + `foreign_key_list` → columns [name, declared type,
+  pk, notnull, default], pk, FKs; null for internal/missing tables),
+  `all(sql, params)`, `first(sql, params)`. Deliberately bypasses drizzle —
+  userland tables are discovered at runtime, not in the schema. The admin
+  schema surface reuses `tableInfo`.
 - `policy.repository.ts` — `rest_policy` reads via drizzle
   (`listForTable`); writes belong to the admin surface.
 Keywords: repositories, PRAGMA introspection, raw D1 execution.
@@ -344,9 +345,9 @@ Keywords: RLS compilation, policies, USING, WITH CHECK, auth.uid.
 
 ### `src/rest/introspect.ts` (~55 lines)
 Table-exposure rules and introspection types. Exports: `isExposable`
-(identifier charset + internal-table blocklist), `ColumnInfo`, `ForeignKey`,
-`TableInfo`. The PRAGMA introspection itself lives in
-`repositories/table.repository.ts`. Internal tables (everything in drizzle
+(identifier charset + internal-table blocklist), `ColumnInfo` (name, declared
+`type`, `pk`, `notnull`, `default`), `ForeignKey`, `TableInfo`. The PRAGMA
+introspection itself lives in `repositories/table.repository.ts`. Internal tables (everything in drizzle
 `schema`, `d1_migrations`, `sqlite_*`, `_cf_*`) are never exposed — hidden
 and nonexistent tables both read as PGRST205.
 Keywords: introspection types, schema cache, hidden tables.
@@ -367,21 +368,24 @@ service-role-gated — deliberately outside `/rest/v1` so the `config` and
 `rest_policy` tables stay hidden from the PostgREST surface. Errors use the
 GoTrue envelope.
 
-### `src/admin/routes.ts` (~50 lines)
+### `src/admin/routes.ts` (~60 lines)
 Route registration only. Exports the `admin` Hono router. Middleware
 resolves config, builds the DI container (`buildAdminContainer` →
 `c.var.svc`) and enforces the service-role gate
 (`AdminAuthService.requireServiceRole` on `apikey`/bearer via `bearerFrom`).
 Routes: `GET/PUT /config`, `DELETE /config/:key`, `GET/POST /policies`,
-`PATCH/DELETE /policies/:id`.
+`PATCH/DELETE /policies/:id`, `GET /tables`, `GET /tables/:table`.
 Keywords: admin routing, service-role gate, DI container wiring.
 
-### `src/admin/container.ts` (~35 lines)
+### `src/admin/container.ts` (~40 lines)
 `AdminContainer` (`auth: IAdminAuthService`, `config: IConfigService`,
-`policies: IPolicyService`), `buildAdminContainer(db, env, cfg)`,
+`policies: IPolicyService`, `schema: ISchemaService`),
+`buildAdminContainer(db, env, cfg)`,
 `AdminVars`/`AdminHonoEnv`/`AdminContext` (Hono typing). ConfigService gets
 the raw deployment env — `setConfig` encrypts with `BETTER_AUTH_SECRET`,
-which is never overridable.
+which is never overridable. SchemaService gets a `SchemaRepository` on the
+raw D1 binding (`env.DB`) — userland tables are discovered at runtime, not in
+the drizzle schema.
 Keywords: dependency injection, container.
 
 ### `src/admin/handlers/` (one function per endpoint)
@@ -391,7 +395,11 @@ Stateless exported functions reading the container from `c.var.svc` per call.
 - `policy.handler.ts` — `listPolicies`/`createPolicy`/`updatePolicy`/
   `removePolicy`: GET /policies[?table=], POST /policies (201),
   PATCH/DELETE /policies/:id (integer id check; 404 on missing).
-Keywords: admin handlers, config endpoints, policy endpoints.
+- `schema.handler.ts` — `listTables`/`describeTable`: GET /tables
+  (`{tables:[{name}]}`), GET /tables/:table (full introspection; 404 on
+  hidden/missing).
+Keywords: admin handlers, config endpoints, policy endpoints, schema
+introspection.
 
 ### `src/admin/services/`
 - `admin-auth.service.ts` — `AdminAuthService.requireServiceRole`: accepts
@@ -400,6 +408,13 @@ Keywords: admin handlers, config endpoints, policy endpoints.
 - `config.service.ts` — `ConfigService`: `list`/`set`/`remove` with key
   validation (rejects unknown/non-overridable keys and non-string values
   400); thin policy layer over the shared store in `src/lib/config.ts`.
+- `schema.service.ts` — `SchemaService` (`ISchemaService`): `listTables`
+  (filters `sqlite_master` names by `isExposable`, sorts, `{name}` shape),
+  `describeTable` (reuses the REST `TableInfo` → wire shape: `columns`
+  [`name`,`type`,`pk`,`notnull`,`default`], `primaryKey`, `foreignKeys`
+  [`column`,`references:{table,column}`]; 404 `table_not_found` when the
+  table is hidden/missing). Exports `TableSummary`, `ColumnDescription`,
+  `ForeignKeyDescription`, `TableDescription`.
 - `policy.service.ts` — `PolicyService`: policy body validation (operation
   enum, table must be exposable via `isExposable`, expressions
   compile-checked with `compileExpr` — `auth.jwt()` and `;` rejected) +
@@ -413,7 +428,13 @@ validation.
   `rest_policy` via drizzle (`list`, `insert`, `update`, `delete`, all
   `.returning()`); the REST surface's own `PolicyRepository` reads a
   narrower projection, this one owns the writes.
-Keywords: admin repository, rest_policy CRUD.
+- `schema.repository.ts` — `SchemaRepository` (`ISchemaRepository`) on the
+  raw D1 binding: `listTableNames` (`SELECT name FROM sqlite_master WHERE
+  type='table'` — kept off the PostgREST surface) and `tableInfo` delegating
+  to the REST `TableRepository` (reuses its PRAGMA introspection rather than
+  duplicating it).
+Keywords: admin repository, rest_policy CRUD, sqlite_master, schema
+introspection.
 
 ## Lib (`src/lib/`)
 
@@ -507,7 +528,7 @@ journal/snapshots. Never edit applied migrations — add new ones via
 ## Test & tooling
 
 ### `test/e2e/` (TypeScript on `node:test`, run natively by Node ≥ 23)
-The only test suite — 164 checks driving the server through real
+The only test suite — driving the server through real
 `supabase-js` (wire compatibility is the point). Reads OTP codes from the
 `wrangler dev` log tail. Run: `pnpm dev` + `pnpm test:e2e` (which is
 `node --test --test-concurrency=1 "test/e2e/auth/*.test.ts" "test/e2e/rest/*.test.ts"`;
@@ -551,6 +572,11 @@ concurrently.
 - `rest/policies.test.ts` — `/admin/v1/policies` CRUD: gating, validation
   (operation enum, exposable table, expression compile check), live effect
   on `/rest/v1`, patch/delete incl. 404s.
+- `rest/introspect.test.ts` — `/admin/v1/tables` schema introspection:
+  gating (no key 401, anon 403), listing hides internal tables + shows the
+  `rest/fixtures.sql` userland tables sorted, single-table describe returns
+  typed columns + `primaryKey` + `foreignKeys` (project_id → e2e_projects),
+  404 on hidden/missing/sqlite_* tables.
 
 Keywords: e2e tests, supabase-js client, wire compatibility.
 

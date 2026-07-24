@@ -1,10 +1,12 @@
 /**
- * Admin surface: /admin/v1/config and /admin/v1/policies.
+ * Admin surface: /admin/v1/config, /admin/v1/policies, /admin/v1/tables.
  *
  * Lets an operator read and change the runtime `config` overrides (see
- * src/lib/config.ts) and manage the `rest_policy` RLS policies without a
- * redeploy. Deliberately NOT under /rest/v1 — both tables stay hidden from
- * the PostgREST surface, and these endpoints are the only door to them.
+ * src/lib/config.ts), manage the `rest_policy` RLS policies without a
+ * redeploy, and introspect the userland schema (list tables + describe one
+ * table's columns/keys) for a Supabase-style Table Editor. Deliberately NOT
+ * under /rest/v1 — the config/policy tables and sqlite_master stay hidden
+ * from the PostgREST surface, and these endpoints are the only door to them.
  * Every route requires the service-role key; the anon key is never
  * sufficient.
  *
@@ -26,6 +28,7 @@ import {
   removePolicy,
   updatePolicy,
 } from "./handlers/policy.handler";
+import { describeTable, listTables } from "./handlers/schema.handler";
 
 export const admin = new Hono<AdminHonoEnv>();
 
@@ -50,3 +53,6 @@ admin.get("/policies", listPolicies);
 admin.post("/policies", createPolicy);
 admin.patch("/policies/:id", updatePolicy);
 admin.delete("/policies/:id", removePolicy);
+
+admin.get("/tables", listTables);
+admin.get("/tables/:table", describeTable);
